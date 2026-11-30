@@ -1,4 +1,4 @@
-old preview section lines 21..30:   |## 预览|   ||   |![双风格](preview/02_双风格.png)|   ||   |![三平台导入](preview/03_三平台导入.png)|   ||   |![全部免费](preview/04_全部免费.png)|   ||   |![每日推荐](preview/05_每日推荐.png)|   || # MINova
+# MINova
 
 一个 Android 音乐播放器：多平台音源聚合、歌单导入与云同步、歌词、个性化主题。
 
