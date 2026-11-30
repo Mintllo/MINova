@@ -1,4 +1,4 @@
-# MINova
+old preview section lines 21..30:   |## 预览|   ||   |![双风格](preview/02_双风格.png)|   ||   |![三平台导入](preview/03_三平台导入.png)|   ||   |![全部免费](preview/04_全部免费.png)|   ||   |![每日推荐](preview/05_每日推荐.png)|   || # MINova
 
 一个 Android 音乐播放器：多平台音源聚合、歌单导入与云同步、歌词、个性化主题。
 
@@ -20,14 +20,23 @@
 
 ## 预览
 
+![全新3D歌单](preview/02_全新3D歌单.png)
+
+![3D歌单来源](preview/03_3D歌单_来源Current.png)
+
+![全屏播放页](preview/04_全屏音乐播放页.png)
+
+![推荐与每日30首](preview/05_推荐与每日30首.png)
+
+![听歌足迹](preview/06_听歌足迹.png)
+
 ![双风格](preview/02_双风格.png)
 
 ![三平台导入](preview/03_三平台导入.png)
 
 ![全部免费](preview/04_全部免费.png)
 
-![每日推荐](preview/05_每日推荐.png)
-
 ## 协议
 
 本项目以 **GNU GPL-3.0** 开源（完整条款见 [LICENSE](LICENSE)）。
+
