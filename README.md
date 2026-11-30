@@ -1,5 +1,7 @@
 # MINova
 
+![功能总览](preview/MINova_11月30_功能总览.png)
+
 一个 Android 音乐播放器：多平台音源聚合、歌单导入与云同步、歌词、个性化主题。
 
 本项目以 **GNU GPL-3.0** 开源（完整条款见 [LICENSE](LICENSE)）。
