@@ -3,6 +3,7 @@ package com.HyperX.MI.Na
 import android.content.Context
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.Dispatchers
@@ -1140,15 +1141,115 @@ object MusicApiClient {
         }
     }
 
-    suspend fun searchSongs(keyword: String, source: MusicSource, page: Int = 1): List<PlaylistSong> = withContext(Dispatchers.IO) {
+    // ------------------------------------------------------------------
+    //  搜索重试 + 跨源兜底 + 结果缓存（1.3.7 审查修复：搜索不稳定）
+    //
+    //  根因：go-music-api 的网易云搜索走 weapi，有并发限制/限流，会随机失败 ——
+    //  同一个关键词（如「you（混音版Bootleg）」）有时搜得到有时搜不到。措施：
+    //    ① LRU 结果缓存（key=源|页|关键词，容量 64，TTL 60s）：同一查询短时间内
+    //       直接返回缓存，不再把重复请求砸向已经限流的上游；
+    //    ② 重试：第一次失败（空结果或异常）→ 等 500ms 再用同一源重试一次；
+    //    ③ 跨源兜底（仅 UI 搜索路径 opt-in [allowFallback]）：两次都失败 → 换一个源
+    //       （网易挂了换酷我）再搜一次；最多重试 2 次（初次 + 2 次重试 = ≤3 个请求）。
+    //    ④ 兜底换源后返回的歌曲一律打上**实际出结果的源**（[searchSingleSource] 补标），
+    //       绝不让上层把 B 源的歌标成 A 源 —— 否则播放/歌词/下载会串源拿错歌。
+    // ------------------------------------------------------------------
+
+    /** 搜索结果缓存条目（[searchResultCache] 的 LRU 值）。 */
+    private class SearchCacheEntry(val songs: List<PlaylistSong>, val at: Long)
+
+    /** 搜索结果 LRU 缓存：容量 64 条，TTL [SEARCH_CACHE_TTL_MS]。 */
+    private val searchResultCache = android.util.LruCache<String, SearchCacheEntry>(64)
+
+    /** 搜索缓存有效期（ms）。 */
+    private const val SEARCH_CACHE_TTL_MS = 60_000L
+
+    /** 首次搜索失败后的重试等待（ms）。 */
+    private const val SEARCH_RETRY_DELAY_MS = 500L
+
+    /**
+     * 跨源兜底的换源顺序（UI 搜索路径）：换源优先选免费/快 CDN 平台，网易兜底次之。
+     * 只在 [searchSongs] 的 allowFallback 分支使用；播放解析的内部严格匹配
+     * （[strictResolve] / [discoverTargetDurationSec]）不传 allowFallback，不受换源影响。
+     */
+    private val SEARCH_FALLBACK_SOURCES = listOf("kuwo", "netease", "migu", "qq", "kugou")
+
+    /**
+     * 简化版歌曲搜索（`/api/v1/music/search?type=song`）。
+     *
+     * @param allowFallback true = 允许「500ms 重试 + 换源兜底」（UI 搜索路径用）；
+     *                      false = 只搜指定源一次（播放解析的严格匹配用它 —— 换源会
+     *                      污染候选池的平台归属，必须保持单源语义）。
+     */
+    suspend fun searchSongs(
+        keyword: String,
+        source: MusicSource,
+        page: Int = 1,
+        allowFallback: Boolean = false,
+    ): List<PlaylistSong> = withContext(Dispatchers.IO) {
         // 免费曲库走 Internet Archive 的公开接口，不经后端聚合服务
         if (source == MusicSource.ARCHIVE) return@withContext searchArchive(keyword)
         val src = source.apiSourceName() ?: throw MusicApiException("该平台不支持在线搜索")
         if (keyword.isBlank()) throw MusicApiException("搜索关键词不能为空")
+
+        // ① LRU 缓存：TTL 内直接返回。**只缓存非空结果** —— 空结果很可能只是限流抖动，
+        //    缓存住会把「搜不到」钉死 60 秒，反而吞掉重试翻盘的机会。
+        val cacheKey = src + "|" + page + "|" + keyword
+        searchResultCache.get(cacheKey)?.let { e ->
+            if (e.songs.isNotEmpty() && System.currentTimeMillis() - e.at < SEARCH_CACHE_TTL_MS) {
+                return@withContext e.songs
+            }
+            searchResultCache.remove(cacheKey)
+        }
+
+        // ②③ 重试与跨源兜底
+        var lastError: Exception? = null
+        var result = try {
+            searchSingleSource(keyword, src, page)
+        } catch (e: Exception) {
+            lastError = e
+            emptyList()
+        }
+        if (result.isEmpty()) {
+            delay(SEARCH_RETRY_DELAY_MS)
+            result = try {
+                searchSingleSource(keyword, src, page)
+            } catch (e: Exception) {
+                lastError = e
+                emptyList()
+            }
+        }
+        if (result.isEmpty() && allowFallback) {
+            val fb = SEARCH_FALLBACK_SOURCES.firstOrNull { it != src }
+            if (fb != null) {
+                android.util.Log.i("MINova-HTTP", "search fallback: " + src + " -> " + fb + " q=" + keyword)
+                result = try {
+                    searchSingleSource(keyword, fb, page)
+                } catch (e: Exception) {
+                    lastError = e
+                    emptyList()
+                }
+            }
+        }
+        if (result.isNotEmpty()) {
+            searchResultCache.put(cacheKey, SearchCacheEntry(result, System.currentTimeMillis()))
+            return@withContext result
+        }
+        lastError?.let { throw it }
+        emptyList()
+    }
+
+    /**
+     * 对**单个源**发一次搜索请求（无重试/无缓存/无换源，[searchSongs] 的底层）。
+     * 结果里 source 为空的条目补上实际请求的源：上层（MainActivity.fetchMerged 等）
+     * 用 `ps.source.ifBlank { 请求的源 }` 归属平台 —— 兜底换源后若不补标，
+     * B 源的歌会被标成 A 源，播放/歌词/下载按错误平台拿数据就会串到别的歌。
+     */
+    private suspend fun searchSingleSource(keyword: String, src: String, page: Int): List<PlaylistSong> {
         val params = mutableListOf("q" to keyword, "type" to "song", "sources" to src)
-    // 只在翻页时带上 page（page=1 与不传等价，保证原有调用行为不变）
-    if (page > 1) params.add("page" to page.toString())
-    val url = buildUrl(baseUrl, "/api/v1/music/search", params)
+        // 只在翻页时带上 page（page=1 与不传等价，保证原有调用行为不变）
+        if (page > 1) params.add("page" to page.toString())
+        val url = buildUrl(baseUrl, "/api/v1/music/search", params)
         val text = execute("GET", url, timeoutMs = 12_000)
         val data = envelopeData(text)
         val arr = when (data) {
@@ -1156,7 +1257,10 @@ object MusicApiClient {
             is JSONObject -> data.optJSONArray("songs") ?: JSONArray()
             else -> JSONArray()
         }
-        mapSongs(arr)
+        val songs = mapSongs(arr)
+        return if (songs.any { it.source.isBlank() }) {
+            songs.map { if (it.source.isBlank()) it.copy(source = src) else it }
+        } else songs
     }
 
     // ------------------------------------------------------------------

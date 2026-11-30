@@ -1712,6 +1712,11 @@ fun openQQ(context: android.content.Context, qq: String) {
     }
 }
 
+/** 管理本地存储页的打开状态：MainActivity 读取它，在该页隐藏底部导航栏（机制同 PlaylistDetailBus）。 */
+internal object StorageManageBus {
+    val open = mutableStateOf(false)
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun StorageManageScreen(viewModel: PlayerViewModel, backdrop: Backdrop, onBack: () -> Unit) {
@@ -1785,6 +1790,13 @@ fun StorageManageScreen(viewModel: PlayerViewModel, backdrop: Backdrop, onBack: 
         // object 单例状态保留：离开页面不做清理
         AudioConversionManager.attach(downloadDir)
         onDispose { }
+    }
+
+    // 全屏子页标记：打开时通知 MainActivity 隐藏底部导航栏（液态玻璃/MD3）与迷你控制台，
+    // 与 history/playlists 等子页行为一致 —— 管理存储页不应浮着液态玻璃导航栏。
+    DisposableEffect(Unit) {
+        StorageManageBus.open.value = true
+        onDispose { StorageManageBus.open.value = false }
     }
 
     if (showClearAllDialog) {

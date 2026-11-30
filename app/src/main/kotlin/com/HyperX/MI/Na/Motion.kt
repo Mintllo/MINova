@@ -77,27 +77,33 @@ object Motion {
 }
 
 /**
- * 轻量列表项入场：alpha + 上浮 12dp，240ms，index >= 0 时按全局 32ms 错峰（上限 10 项）。
+ * 轻量列表项入场：alpha + 上浮 8dp，**150ms**（1.3.7 审查修复：240ms + 最长 320ms 错峰
+ * 会让快速滑动时的卡片"慢半拍"才出现），index >= 0 时按全局 32ms 错峰（上限 10 项）。
  * 专给长列表（搜索结果/播放历史/收藏/搜索历史弹窗）用：LazyColumn item 状态驱动，
- * 首帧 0 → 240ms 内落定，动画值在 graphicsLayer 内逐帧读取，不触发内容重组、不阻塞滚动。
- * 滚动回收后再进入会重播一次，与 DiscoverScreen/PlaylistScreen 的 enterAnimation 行为一致。
+ * 首帧 0 → 150ms 内落定，动画值在 graphicsLayer 内逐帧读取，不触发内容重组、不阻塞滚动。
+ *
+ * [enabled] = false（列表正在快速滑动时传入）→ 跳过动画与错峰，首帧即完整显示 ——
+ * 滚动回收再进入不再重播"淡入上浮"，卡片不再看起来加载很慢。
+ * [enabled] 默认 true，静止状态下的入场节奏与之前一致（只是更快）。
  */
 @Composable
-fun Modifier.listItemEnter(index: Int = -1): Modifier {
-    var visible by remember { mutableStateOf(false) }
+fun Modifier.listItemEnter(index: Int = -1, enabled: Boolean = true): Modifier {
+    var visible by remember { mutableStateOf(!enabled) }
     LaunchedEffect(Unit) {
-        val d = Motion.staggerDelayMillis(index)
-        if (d > 0L) delay(d)
-        visible = true
+        if (!visible) {
+            val d = Motion.staggerDelayMillis(index)
+            if (d > 0L) delay(d)
+            visible = true
+        }
     }
     val alpha by animateFloatAsState(
         targetValue = if (visible) 1f else 0f,
-        animationSpec = tween(240, easing = Motion.enterEasing),
+        animationSpec = tween(150, easing = Motion.enterEasing),
         label = "listItemEnterAlpha"
     )
     val dy by animateDpAsState(
-        targetValue = if (visible) 0.dp else 12.dp,
-        animationSpec = tween(240, easing = Motion.enterEasing),
+        targetValue = if (visible) 0.dp else 8.dp,
+        animationSpec = tween(150, easing = Motion.enterEasing),
         label = "listItemEnterDy"
     )
     return this.graphicsLayer {

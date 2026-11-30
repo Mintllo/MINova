@@ -143,6 +143,7 @@ import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.graphicsLayer
@@ -186,6 +187,12 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
 import coil3.compose.AsyncImage
+import coil3.compose.AsyncImagePainter
+import coil3.request.ImageRequest
+import coil3.request.SuccessResult
+import coil3.request.allowHardware
+import coil3.request.crossfade
+import coil3.toBitmap
 import com.google.gson.Gson
 import com.kyant.backdrop.Backdrop
 import com.kyant.backdrop.backdrops.layerBackdrop
@@ -392,7 +399,10 @@ class MusicApiService {
                         // 其余源的结果照常返回。
                         kotlinx.coroutines.withTimeoutOrNull(8_000) {
                             runCatching {
-                                MusicApiClient.searchSongs(keyword, MusicSource.fromName(srcName))
+                                // allowFallback=true：单源失败(空/异常)时 500ms 重试 + 换源兜底
+                                //（1.3.7 审查修复：搜索不稳定）。兜底回来的歌曲在
+                                // searchSingleSource 里已补标真实来源，归属不会串。
+                                MusicApiClient.searchSongs(keyword, MusicSource.fromName(srcName), 1, allowFallback = true)
                             }.getOrNull().orEmpty()
                         }.orEmpty()
                     }
@@ -511,7 +521,9 @@ class MusicApiService {
                 srcName to async(Dispatchers.IO) {
                     kotlinx.coroutines.withTimeoutOrNull(8_000) {
                         runCatching {
-                            MusicApiClient.searchSongs(keyword, MusicSource.fromName(srcName), page)
+                            // allowFallback=true：与主搜索同一套「重试 + 换源兜底」口径
+                            //（1.3.7 审查修复：搜索不稳定，翻页同样要稳）。
+                            MusicApiClient.searchSongs(keyword, MusicSource.fromName(srcName), page, allowFallback = true)
                         }.getOrNull().orEmpty()
                     }.orEmpty()
                 }
@@ -1375,7 +1387,8 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                 val list = mutableListOf<Song>()
                 for (i in 0 until array.length()) {
                     val item = array.getJSONObject(i)
-                    list.add(Song(id = item.getString("id"), name = item.getString("name"), artist = item.getString("artist"), album = item.optString("album", ""), duration = item.optLong("duration", 0), picUrl = item.optString("picUrl", "")))
+                    // 1.3.7 审查修复（source 丢失路径 ④）：已下载列表恢复时读回 source
+                    list.add(Song(id = item.getString("id"), name = item.getString("name"), artist = item.getString("artist"), album = item.optString("album", ""), duration = item.optLong("duration", 0), picUrl = item.optString("picUrl", ""), source = item.optString("source", "")))
                 }
                 _downloadedSongs.value = list
             }
@@ -1415,6 +1428,9 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                 val item = org.json.JSONObject()
                 item.put("id", song.id); item.put("name", song.name); item.put("artist", song.artist)
                 item.put("album", song.album); item.put("duration", song.duration); item.put("picUrl", song.picUrl)
+                // 1.3.7 审查修复（source 丢失路径 ④）：已下载列表落盘带 source，
+                // 重启后同一条目仍可按「同源同 id」直接解析，不必再走严格匹配重搜。
+                item.put("source", song.source)
                 array.put(item)
             }
             downloadInfoFile.writeText(array.toString())
@@ -1424,28 +1440,84 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     fun downloadSong(song: Song, onProgress: (Float) -> Unit = {}, onComplete: (Boolean) -> Unit = {}) {
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                val url = run {
-                    MusicApiClient.resolveUnblockUrl(song.id)?.let { if (it.startsWith("http")) return@run it }
-                    val keys = listOf("kuwo", "migu", "netease", "qq")
-                    for (k in keys) {
-                        runCatching { MusicApiClient.resolveSongUrlByName(song.id, song.name, song.artist, k) }
-                            .getOrNull()?.let { if (it.startsWith("http")) return@run it }
-                    }
-                    // 关键：这个兜底是网易云的 outer 接口，只能拿网易云自己的 id 用。
-                    // 其他平台（B站/酷我/酷狗…）的 id 丢进去，网易云会返回"同 id 的另一首歌"，
-                    // 于是歌名/封面/歌词都对、声音却完全不是那首歌。
-                    if (song.source.equals("netease", ignoreCase = true)) {
-                        apiService.getFallbackUrl(song.id)
-                    } else {
+                // ── 问题 3 修复（1.3.7 审查）：下载的歌必须和用户点的那首**一模一样** ──
+                // 旧逻辑：resolveUnblockUrl → 按 kuwo/migu/netease/qq 逐源「按歌名严格匹配」
+                // （resolveSongUrlByName 压根不用 id）→ 网易 outer 兜底 —— 跨源按名匹配只要
+                // 撞上同名不同版本/同名翻唱（如「you (混音版 Bootleg)」），下载下来的就是
+                // 另一首歌。新逻辑：**只用歌曲自己的 source + 自己的 id** 解析直链
+                // （同源同 id 必然是同一首歌）；解析失败（VIP/版权/无 Cookie）→
+                // 提示「该歌曲暂无免费下载源」，宁可下载失败也绝不下载错的。
+                // 注：来源未知的旧歌曲（历史/收藏/下载列表里的老条目没有 source 字段，
+                //     1.3.7 序列化修复 A 之前的存量数据）**不再**按无源立抛 —— 那会让
+                //     「收藏里的歌能播（播放走跨源严格匹配兜底）但下载必挂（入口直接抛）」。
+                //     现在空 source 时先按播放同款思路严格匹配重搜（resolveByStrictMatch：
+                //     歌名完全相等 + 歌手任一名字相等 + 时长差 ≤3s 三重校验，
+                //     宁可不下载也不下错歌），拿到候选的 source + id 后继续下面的同源同 id 链；
+                //     严格匹配也找不到才判「暂无免费下载源」。
+                //     注意：文件名/已下载落盘仍用用户点的那首歌（song.id），解析直链才用
+                //     严格匹配条目（dl）—— 播放本地/删除下载都按 song.id 寻址，身份不能换。
+                var dl = song // 实际用于解析直链的歌曲条目（空源时被严格匹配结果替换）
+                var ownSource = song.source.trim().lowercase()
+                if (ownSource.isBlank() || song.id.isBlank()) {
+                    val resolved = runCatching { resolveByStrictMatch(song) }.getOrNull()
+                    if (resolved == null || resolved.source.isBlank() || resolved.id.isBlank()) {
                         throw IllegalStateException("NO_FREE_SOURCE")
                     }
+                    dl = resolved
+                    ownSource = resolved.source.trim().lowercase()
                 }
+                // ── 1.3.7 回归修复：解析链与 playSong 对齐（只去掉跨源换歌）──
+                // 上一版只调 resolveSongUrl（同源同 id 严格直取）。netease 歌的直链接口
+                // 对 VIP/无 Cookie/直链防盗链常返回空 —— 而播放走的是串流代理（服务端取流，
+                // 取的仍是这首歌曲自己的 id），照样出声。结果「能播的歌下不了」，
+                // 大面积误报「该歌曲暂无免费下载源」。现在按播放同款链路解析：
+                //   ① resolveFastUrl 全链（自身源快 CDN 直取 / netease 串流代理 / 候选池抢答）
+                //     —— 只接受结果源 == 自身源的条目；跨源候选（哪怕严格匹配）一律拒绝，
+                //     「宁可不下载也不下错歌」的原则不变。
+                //   ② 同源兜底 candidateUrl(自身id, 自身源)：netease 串流代理优先、
+                //     其它源直链优先代理兜底 —— 全部是这首歌曲自己的 id，绝不换歌。
+                //   ③ 服务端偶发慢响应/限流抖动 → 等 1 秒把 ①② 整链重试一次（与 playSong 一致）。
+                // 只有 ①②③ 全空才判「暂无免费下载源」。
+                fun acceptFast(fast: FastResolve?): String {
+                    val u = fast?.play?.url ?: ""
+                    val src = fast?.play?.source?.trim()?.lowercase() ?: ""
+                    return if (u.startsWith("http") && src == ownSource) u else ""
+                }
+                var url = acceptFast(
+                    runCatching {
+                        kotlinx.coroutines.withTimeoutOrNull(20_000) {
+                            MusicApiClient.resolveFastUrl(dl.id, dl.name, dl.artist, dl.source, dl.duration)
+                        }
+                    }.getOrNull()
+                )
+                if (url.isBlank()) {
+                    url = runCatching { MusicApiClient.candidateUrl(dl.id, ownSource) }.getOrNull().orEmpty()
+                }
+                if (url.isBlank()) {
+                    kotlinx.coroutines.delay(1_000L)
+                    url = acceptFast(
+                        runCatching {
+                            kotlinx.coroutines.withTimeoutOrNull(20_000) {
+                                MusicApiClient.resolveFastUrl(dl.id, dl.name, dl.artist, dl.source, dl.duration)
+                            }
+                        }.getOrNull()
+                    )
+                    if (url.isBlank()) {
+                        url = runCatching { MusicApiClient.candidateUrl(dl.id, ownSource) }.getOrNull().orEmpty()
+                    }
+                }
+                if (url.isBlank()) throw IllegalStateException("NO_FREE_SOURCE")
+                // ── 1.3.7 审查修复：下载的音乐要内嵌封面与元数据 ──
+                // 音频先下到 .tmp 临时文件；完成后拉取封面（song.picUrl，失败不阻断下载），
+                // 手写 ID3v2.3 标签（TIT2 标题 / TPE1 歌手 / TALB 专辑 / APIC 前封面），
+                // 标签 + 音频合成最终 mp3。中途失败不会留下"能扫到但没有信息"的半截文件。
                 val musicFile = File(downloadDir, "${song.id}.mp3")
+                val tempFile = File(downloadDir, "${song.id}.mp3.tmp")
                 val connection = URL(url).openConnection() as HttpURLConnection
                 connection.connectTimeout = 15000; connection.readTimeout = 15000; connection.connect()
                 val fileLength = connection.contentLength
                 val inputStream = connection.inputStream
-                val outputStream = FileOutputStream(musicFile)
+                val outputStream = FileOutputStream(tempFile)
                 val buffer = ByteArray(8192)
                 var totalRead = 0L; var read: Int
                 var lastReported = -2f
@@ -1470,10 +1542,195 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                     }
                 }
                 outputStream.close(); inputStream.close(); connection.disconnect()
+                // 封面下载（尽力而为：拿不到就不写 APIC 帧，标题/歌手/专辑正文帧照写）
+                val coverBytes = runCatching { fetchCoverBytes(song.picUrl) }.getOrNull()
+                val id3Tag = runCatching { buildId3v23Tag(song.name, song.artist, song.album, coverBytes) }.getOrNull()
+                FileOutputStream(musicFile).use { out ->
+                    if (id3Tag != null) out.write(id3Tag)
+                    tempFile.inputStream().use { it.copyTo(out) }
+                }
+                tempFile.delete()
                 val updatedList = _downloadedSongs.value.toMutableList()
                 if (!updatedList.any { it.id == song.id }) { updatedList.add(0, song); _downloadedSongs.value = updatedList; saveDownloadedSongs() }
                 withContext(Dispatchers.Main) { _toastMessage.value = "下载完成：${song.name}"; onComplete(true) }
-            } catch (e: Exception) { withContext(Dispatchers.Main) { _toastMessage.value = "下载失败"; onComplete(false) } }
+            } catch (e: Exception) {
+                // 半截的临时音频直接清掉，不给下载目录留垃圾文件
+                runCatching { File(downloadDir, "${song.id}.mp3.tmp").delete() }
+                // NO_FREE_SOURCE / NO_STRICT_MATCH = 当前源解析不到免费直链（VIP/版权/无 Cookie），
+                // 不是网络故障 —— 提示要准确，别让用户以为是自己网络的问题。
+                val noSource = e.message?.contains("NO_FREE_SOURCE") == true ||
+                    e.message?.contains("NO_STRICT_MATCH") == true
+                withContext(Dispatchers.Main) {
+                    _toastMessage.value = if (noSource) "该歌曲暂无免费下载源" else "下载失败"
+                    onComplete(false)
+                }
+            }
+        }
+    }
+
+    /**
+     * 空 source 老条目的严格匹配重搜（downloadSong 入口兜底，1.3.7 审查补丁）。
+     *
+     * 背景：1.3.7 序列化修复 A 之前的收藏/云端历史/下载列表存量数据没有 source 字段，
+     * 旧版 downloadSong 入口直接抛 NO_FREE_SOURCE，三层解析一次都不跑 —— 而**播放**对
+     * 同一条目走跨源严格匹配照样能播，形成「能播不能下」的不对称。
+     *
+     * 做法：按「歌名 + 歌手」搜全源（apiService.search 聚合六源，带缓存与重试），
+     * 只接受**同时满足**以下三条的候选（对齐 MusicApiClient.isStrictSameSong 的口径，
+     * 「宁可不下载也不下错歌」）：
+     *   ① 歌名完全相等（ignoreCase，含括号里的版本词 —— 「you」匹配不上「you (混音版 Bootleg)」，
+     *      同名不同版本在这里天然被挡掉）；
+     *   ② 歌手匹配：双方按常见分隔符（/ , 、 & ;）拆分后有任一名字相等（ignoreCase）；
+     *      存储条目歌手为空时②无法判定，此时必须有③的时长指纹兜底，否则拒绝；
+     *   ③ 双方 duration 都 > 0 时差 ≤ 3 秒（Song.duration 单位是秒）。
+     * 命中返回第一个带 source/id 的候选 Song；找不到返回 null（调用方据此报「暂无免费下载源」）。
+     */
+    private suspend fun resolveByStrictMatch(song: Song): Song? {
+        val name = song.name.trim()
+        val artist = song.artist.trim()
+        if (name.isBlank()) return null
+        val keyword = if (artist.isBlank()) name else "$name $artist"
+        val results = runCatching {
+            kotlinx.coroutines.withTimeoutOrNull(20_000) { apiService.search(keyword) }
+        }.getOrNull()?.getOrNull().orEmpty()
+        fun artistTokens(raw: String): List<String> =
+            raw.split('/', ',', '，', '、', '&', ';', '；')
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+        val targetArtistTokens = artistTokens(artist)
+        for (cand in results) {
+            if (cand.source.isBlank() || cand.id.isBlank()) continue
+            // ① 歌名完全相等（含版本词；ignoreCase）
+            if (!cand.name.trim().equals(name, ignoreCase = true)) continue
+            // ② 歌手匹配：任一名字相等；一方缺失时必须有时长指纹兜底
+            val candArtistTokens = artistTokens(cand.artist)
+            val artistOk = targetArtistTokens.isNotEmpty() && candArtistTokens.isNotEmpty() &&
+                candArtistTokens.any { c -> targetArtistTokens.any { it.equals(c, ignoreCase = true) } }
+            val bothDuration = song.duration > 0 && cand.duration > 0
+            if (!artistOk && !bothDuration) continue
+            // ③ 时长指纹（秒；任一侧未知则跳过该项）
+            if (bothDuration && kotlin.math.abs(cand.duration - song.duration) > 3L) continue
+            return cand
+        }
+        return null
+    }
+
+    // ── ID3v2.3 标签写入（下载内嵌封面/标题/歌手/专辑，纯手写字节，无第三方依赖）──
+    // 标签头："ID3" + 版本 2.3 + 标志 0 + 尺寸（syncsafe：每字节最高位为 0，28 位有效）。
+    // 帧头：帧 ID(4) + 帧尺寸(4) + 标志(2)。注意：v2.3 的帧尺寸是**普通大端整数**，
+    // 只有 v2.4 才用 syncsafe —— 这里写 syncsafe 会让播放器解析出错误的帧长。
+    // 文本编码用 0x01（UTF-16 带 BOM）：v2.3 标准支持的两种编码（ISO-8859-1/UTF-16）里，
+    // 只有它能无损存下中文/日文歌名。
+
+    /** ID3v2.3 标签头尺寸：syncsafe 28 位整数（每字节只留低 7 位）。 */
+    private fun id3SyncSafeSize(size: Int): ByteArray = byteArrayOf(
+        ((size shr 21) and 0x7F).toByte(),
+        ((size shr 14) and 0x7F).toByte(),
+        ((size shr 7) and 0x7F).toByte(),
+        (size and 0x7F).toByte()
+    )
+
+    /** ID3v2.3 帧尺寸：普通 32 位大端整数（v2.4 才是 syncsafe）。 */
+    private fun id3FrameSize(size: Int): ByteArray = byteArrayOf(
+        ((size shr 24) and 0xFF).toByte(),
+        ((size shr 16) and 0xFF).toByte(),
+        ((size shr 8) and 0xFF).toByte(),
+        (size and 0xFF).toByte()
+    )
+
+    /** v2.3 文本内容：编码字节 0x01（UTF-16 带 BOM）+ BOM(FF FE=LE) + UTF-16LE 正文 + 2 字节 0x00 终止符。 */
+    private fun id3Utf16Text(text: String): ByteArray {
+        val body = text.toByteArray(Charsets.UTF_16LE)
+        val out = ByteArray(3 + body.size + 2)
+        out[0] = 0x01
+        out[1] = 0xFF.toByte(); out[2] = 0xFE.toByte()   // BOM → LE
+        body.copyInto(out, 3)                             // 末尾 2 字节默认 0x00 = 终止符
+        return out
+    }
+
+    /** 文本帧（TIT2/TPE1/TALB）：帧头 + 内容（标志位 2 字节保持 0x0000）。 */
+    private fun id3TextFrame(id: String, text: String): ByteArray {
+        val content = id3Utf16Text(text)
+        val frame = ByteArray(10 + content.size)
+        id.toByteArray(Charsets.ISO_8859_1).copyInto(frame)
+        id3FrameSize(content.size).copyInto(frame, 4)
+        content.copyInto(frame, 10)
+        return frame
+    }
+
+    /** APIC 封面帧：编码 + MIME(ISO-8859-1, 0 终止) + 图片类型(0x03 前封面) + 空描述(UTF-16 终止) + 图片数据。 */
+    private fun id3ApicFrame(mime: String, image: ByteArray): ByteArray {
+        val mimeBytes = mime.toByteArray(Charsets.ISO_8859_1)
+        val content = ByteArray(1 + mimeBytes.size + 1 + 1 + 4 + image.size)
+        var p = 0
+        content[p++] = 0x01                              // encoding: UTF-16 with BOM
+        mimeBytes.copyInto(content, p); p += mimeBytes.size
+        content[p++] = 0                                 // MIME 终止符
+        content[p++] = 0x03                              // picture type: front cover
+        content[p++] = 0xFF.toByte(); content[p++] = 0xFE.toByte()  // 空描述的 BOM
+        // 描述 UTF-16 终止符 2 字节保持 0x00，其后是图片数据
+        image.copyInto(content, p)
+        val frame = ByteArray(10 + content.size)
+        "APIC".toByteArray(Charsets.ISO_8859_1).copyInto(frame)
+        id3FrameSize(content.size).copyInto(frame, 4)
+        content.copyInto(frame, 10)
+        return frame
+    }
+
+    /** 图片格式嗅探：只认 JPEG / PNG（各音源封面绝大多数是这两种）；其他格式不写封面帧。 */
+    private fun id3ImageMime(data: ByteArray): String? = when {
+        data.size > 3 && data[0] == 0xFF.toByte() && data[1] == 0xD8.toByte() && data[2] == 0xFF.toByte() -> "image/jpeg"
+        data.size > 4 && data[0] == 0x89.toByte() && data[1] == 0x50.toByte() && data[2] == 0x4E.toByte() && data[3] == 0x47.toByte() -> "image/png"
+        else -> null
+    }
+
+    /**
+     * 构造完整 ID3v2.3 标签（TIT2 标题 / TPE1 歌手 / TALB 专辑 / APIC 封面）。
+     * 全部为空且无封面时返回 null，调用方直接写原音频，不浪费 10 字节头。
+     */
+    private fun buildId3v23Tag(title: String, artist: String, album: String, cover: ByteArray?): ByteArray? {
+        val frames = ArrayList<ByteArray>(4)
+        val t = title.trim(); if (t.isNotEmpty()) frames.add(id3TextFrame("TIT2", t))
+        val ar = artist.trim(); if (ar.isNotEmpty()) frames.add(id3TextFrame("TPE1", ar))
+        val al = album.trim(); if (al.isNotEmpty()) frames.add(id3TextFrame("TALB", al))
+        if (cover != null && cover.size > 64) {
+            val mime = id3ImageMime(cover)
+            if (mime != null) frames.add(id3ApicFrame(mime, cover))
+        }
+        if (frames.isEmpty()) return null
+        val bodySize = frames.sumOf { it.size }
+        val header = ByteArray(10)
+        "ID3".toByteArray(Charsets.ISO_8859_1).copyInto(header)
+        header[3] = 0x03; header[4] = 0x00               // 版本 v2.3
+        header[5] = 0x00                                 // 标志：无
+        id3SyncSafeSize(bodySize).copyInto(header, 6)
+        return header + frames.reduce { acc, b -> acc + b }
+    }
+
+    /** 下载封面图到内存（上限 8MB 防爆内存；失败/太小/非图返回 null，不阻断下载）。 */
+    private fun fetchCoverBytes(picUrl: String): ByteArray? {
+        if (picUrl.isBlank()) return null
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = URL(picUrl).openConnection() as HttpURLConnection
+            conn.connectTimeout = 10000
+            conn.readTimeout = 10000
+            conn.setRequestProperty("User-Agent", "Mozilla/5.0")
+            val input = conn.inputStream
+            val max = 8 * 1024 * 1024
+            val buf = java.io.ByteArrayOutputStream()
+            val tmp = ByteArray(8192)
+            var n: Int
+            while (input.read(tmp).also { n = it } != -1) {
+                buf.write(tmp, 0, n)
+                if (buf.size() > max) return null
+            }
+            val data = buf.toByteArray()
+            if (data.size >= 64) data else null
+        } catch (_: Exception) {
+            null
+        } finally {
+            runCatching { conn?.disconnect() }
         }
     }
 
@@ -3234,6 +3491,10 @@ fun watchAd(activity: android.app.Activity) {
                     JSONObject()
                         .put("id", s.id).put("name", s.name).put("artist", s.artist)
                         .put("album", s.album).put("duration", s.duration).put("picUrl", s.picUrl)
+                        // 1.3.7 审查修复（source 丢失路径 ①）：收藏缓存必须带 source。
+                        // 旧版不写 source → 重启后收藏里的歌在 downloadSong 入口被判
+                        // 「无源」直接抛 NO_FREE_SOURCE，三层解析一次都不跑。
+                        .put("source", s.source)
                 )
             }
             favoritesFile.writeText(arr.toString())
@@ -3255,7 +3516,10 @@ fun watchAd(activity: android.app.Activity) {
                     Song(
                         id = id, name = o.optString("name"), artist = o.optString("artist"),
                         album = o.optString("album"), duration = o.optLong("duration"),
-                        picUrl = o.optString("picUrl")
+                        picUrl = o.optString("picUrl"),
+                        // 1.3.7 审查修复（source 丢失路径 ②）：恢复时读回 source；
+                        // 旧缓存没有该字段时 optString 返回空串，行为与旧版一致。
+                        source = o.optString("source")
                     )
                 )
             }
@@ -3405,7 +3669,13 @@ fun loadHistory() {
                         artist = o.optString("artist"),
                         album = "",
                         duration = 0,
-                        picUrl = o.optString("cover_url", "")
+                        picUrl = o.optString("cover_url", ""),
+                        // 1.3.7 审查修复（source 丢失路径 ③）：云端历史带 source 就带上。
+                        // 当前服务端 HistoryEntry 没有 source 字段 → 恒为空串，行为不变；
+                        // 一旦服务端补了字段，这里自动跟上，不再在客户端丢一次。
+                        // 注意：不能往 POST /me/history 的请求体里加 source —— 服务端
+                        // httpx.Decode 用 DisallowUnknownFields，多字段会直接 400。
+                        source = o.optString("source", "")
                     )
                 }
                 _historyList.value = list
@@ -4178,7 +4448,9 @@ fun MainNavigationScreen(viewModel: PlayerViewModel = viewModel()) {
     val sheetFullyOpen = viewModel.isConsoleFullScreen && !sheetFlying
 
     // 任何子界面（设置群/历史/歌单/足迹/配色等）或歌单详情打开时，隐藏底部导航栏（液态玻璃与 MD3 两种形态）。
-    val subPageChromeHidden = activeSubPage != null || PlaylistDetailBus.open.value
+    // 管理本地存储页（ProfileTab 内部子页，见 StorageManageBus）同属全屏子页：
+    // 液态玻璃导航栏不应浮在该页上，与 history/playlists 等子页保持一致。
+    val subPageChromeHidden = activeSubPage != null || PlaylistDetailBus.open.value || StorageManageBus.open.value
 
     // 歌单/详情类子页面：先模糊底下的主内容，再从右侧滑入（进场延迟让模糊先行）；
     // 返回时立刻向右滑出，模糊随退场同步收回。
@@ -5130,7 +5402,7 @@ fun MusicSearchTab(
         //   ⑤ id + source 兜底 → 同一组搜索结果每次顺序完全一致
         // 排序方向：默认倒序，用户可在列表顶部的标签里手动切成正序。
         var searchSortDesc by remember { mutableStateOf(true) }
-        val sortedSearchResults = remember(searchResults, searchSortDesc) {
+        val sortedSearchResults = remember(searchResults, searchSortDesc, lastKeyword) {
             // 稳定排序：只按 垃圾版本 + 来源优先级 两个键，
             // 这样每个音源各自的相关度顺序会被保留（原唱通常在各源第一条）。
             val srcRank = mapOf(
@@ -5158,7 +5430,12 @@ fun MusicSearchTab(
                     )
                 )
             }
-            if (searchSortDesc) ordered.asReversed() else ordered
+            val directed = if (searchSortDesc) ordered.asReversed() else ordered
+            // 问题修复：歌名与搜索词**完全相同**的条目永远排最前（不受正/倒序影响）。
+            // sortedByDescending 是稳定排序：完全同名条目之间、其余条目之间的相对顺序均保持不变。
+            val q = lastKeyword.trim()
+            if (q.isEmpty()) directed
+            else directed.sortedByDescending { if (it.name.equals(q, ignoreCase = true)) 1 else 0 }
         }
 
         // 搜索结果渲染即预解析可见前 10 首（并发、进 prefetchedPlays 缓存）：
@@ -5231,6 +5508,33 @@ fun MusicSearchTab(
                         // 使劲往上滑到底部 → 自动加载下一页（不需要点按钮）
                         LaunchedEffect(moreNearBottom, moreHas, moreLoading) {
                             if (moreNearBottom && moreHas && !moreLoading) viewModel.loadMoreSearch()
+                        }
+                        // ── 1.3.7 审查修复（封面加载不出来）：滚动停止时预加载可见项±6 项的封面
+                        // （200px 降采样进 SearchCoverCache，并发 4）。继续下滑时新行首帧即命中
+                        // 缓存秒上屏；快速滑动中触发的预加载会被 collectLatest 取消，不抢滚动主线程。
+                        val coverPreloadCtx = LocalContext.current
+                        LaunchedEffect(moreState, sortedSearchResults) {
+                            snapshotFlow { moreState.isScrollInProgress }.collectLatest { scrolling ->
+                                if (scrolling) return@collectLatest
+                                val info = moreState.layoutInfo
+                                val first = info.visibleItemsInfo.firstOrNull()?.index ?: return@collectLatest
+                                val last = info.visibleItemsInfo.lastOrNull()?.index ?: return@collectLatest
+                                // item 布局第 0 项是排序标签，歌曲从 index 1 开始
+                                val urls = ((first - 6)..(last + 6)).mapNotNull { idx ->
+                                    sortedSearchResults.getOrNull(idx - 1)?.picUrl?.takeIf { it.isNotBlank() }
+                                }.distinct()
+                                if (urls.isEmpty()) return@collectLatest
+                                val sem = kotlinx.coroutines.sync.Semaphore(4)
+                                kotlinx.coroutines.coroutineScope {
+                                    urls.forEach { u ->
+                                        launch {
+                                            sem.acquire()
+                                            try { SearchCoverCache.preload(coverPreloadCtx, u) }
+                                            finally { sem.release() }
+                                        }
+                                    }
+                                }
+                            }
                         }
                         // 迷雾渐隐（对齐 3D 唱片架两侧雾化遮罩）：列表上下边缘淡出透出背景。
                         // 顶部雾只在已滚动后出现——停在顶部时不雾化排序标签/首行；滚动时 180ms 淡入。
@@ -5342,8 +5646,10 @@ fun MusicSearchTab(
                                         .joinToString("\u0001").lowercase()
                                 }
                             ) { index, song ->
-                                // 列表项错峰入场（alpha+上浮 240ms，按 index 32ms 错峰，上限 10 项）：与收藏/历史列表节奏一致
-                                Box(modifier = Modifier.fillMaxWidth().listItemEnter(index)) {
+                                // 列表项错峰入场（alpha+上浮 150ms，按 index 32ms 错峰，上限 10 项）。
+                                // 1.3.7 审查修复：快速滑动（fling）时跳过入场动画 —— 卡片立即完整显示，
+                                // 不再"白卡 150ms+错峰延迟"才出现；静止时保留快速入场。
+                                Box(modifier = Modifier.fillMaxWidth().listItemEnter(index, enabled = !moreState.isScrollInProgress)) {
                                     SongItem(
                                         song = song,
                                         onAddToPlaylist = { s -> showAddToPlaylist = s },
@@ -8292,6 +8598,106 @@ fun SongLongPressSheet(
         }
 }
 
+/**
+ * 搜索列表封面缓存（1.3.7 审查修复：列表快速滑动时封面大部分加载不出来）。
+ *
+ * 与悬浮窗 CoverCache 同思路的**内存 LruCache**（key = picUrl，128 条）：
+ *   - 列表滚动停止时预加载可见项±缓冲的封面（[preload]，200px 降采样解码）；
+ *   - 行内封面优先命中缓存直接画本地位图（零解码、零淡入、零重组等待）；
+ *   - 未命中走 AsyncImage（同样 200px 降采样 + 150ms 快速淡入），成功后回填缓存。
+ * 封面只需 ~100dp 显示：统一按 [REQUEST_PX]=200px 请求，不再全尺寸解码
+ * （网易等源封面可到 3000px，全尺寸解码是滑动掉帧 + "加载不出来"的主因之一）。
+ */
+object SearchCoverCache {
+
+    /** 内存缓存条数上限（key = picUrl）。 */
+    private const val MAX_ENTRIES = 128
+
+    /** 封面请求边长（px）：约等于 100dp@2x，显示 52dp 的行封面绰绰有余。 */
+    const val REQUEST_PX = 200
+
+    private val cache = android.util.LruCache<String, android.graphics.Bitmap>(MAX_ENTRIES)
+
+    /**
+     * 缓存写入版本号：composable 读它 —— 预加载回填后，已组合的行也能立即换上缓存位图。
+     */
+    internal val version = androidx.compose.runtime.mutableIntStateOf(0)
+
+    fun get(url: String): android.graphics.Bitmap? =
+        if (url.isBlank()) null else cache.get(url)
+
+    fun put(url: String, bmp: android.graphics.Bitmap) {
+        if (url.isBlank() || bmp == null || bmp.isRecycled) return
+        cache.put(url, bmp)
+        version.intValue++
+    }
+
+    /**
+     * 预加载：把封面按 [REQUEST_PX] 降采样解码进内存缓存（走 Coil，同时暖了 Coil 自己的记忆缓存）。
+     * 列表滚动停止时对可见项调用；已缓存/空 URL 直接跳过。失败静默（展示层有自己的兜底图）。
+     */
+    suspend fun preload(context: android.content.Context, url: String) {
+        if (url.isBlank() || get(url) != null) return
+        runCatching {
+            val result = coil3.SingletonImageLoader.get(context).execute(
+                ImageRequest.Builder(context)
+                    .data(url)
+                    .size(REQUEST_PX)
+                    .allowHardware(false)
+                    .build()
+            )
+            if (result is SuccessResult) {
+                val bmp = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                    runCatching { result.image.toBitmap() }.getOrNull()
+                }
+                if (bmp != null && !bmp.isRecycled) put(url, bmp)
+            }
+        }
+    }
+}
+
+/**
+ * 搜索列表行封面（1.3.7 审查修复）：
+ *  ① LruCache 命中 → 直接 Image 画本地位图（秒上屏）；
+ *  ② 未命中 → AsyncImage（200px 降采样 + 150ms 快速淡入），成功后回填 LruCache。
+ * 订阅 [SearchCoverCache.version]：预加载完成后已组合的行也能立刻换上缓存位图。
+ */
+@Composable
+fun SearchCoverImage(
+    url: String,
+    modifier: Modifier = Modifier,
+) {
+    val cacheVersion = SearchCoverCache.version.intValue
+    val cached = remember(url, cacheVersion) { SearchCoverCache.get(url) }
+    if (cached != null && !cached.isRecycled) {
+        Image(
+            bitmap = cached.asImageBitmap(),
+            contentDescription = null,
+            contentScale = ContentScale.Crop,
+            modifier = modifier
+        )
+    } else {
+        AsyncImage(
+            model = ImageRequest.Builder(LocalContext.current)
+                .data(url)
+                .size(SearchCoverCache.REQUEST_PX)
+                .crossfade(150)
+                .build(),
+            contentDescription = null,
+            contentScale = ContentScale.Crop,
+            modifier = modifier,
+            onState = { state ->
+                if (state is AsyncImagePainter.State.Success) {
+                    runCatching {
+                        val bmp = state.result.image.toBitmap()
+                        if (bmp != null && !bmp.isRecycled) SearchCoverCache.put(url, bmp)
+                    }
+                }
+            },
+        )
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 fun SongItem(
@@ -8387,10 +8793,10 @@ fun SongItem(
                         modifier = Modifier.fillMaxSize()
                     )
                     if (song.picUrl.isNotEmpty()) {
-                        AsyncImage(
-                            model = song.picUrl,
-                            contentDescription = null,
-                            contentScale = ContentScale.Crop,
+                        // 1.3.7 审查修复：封面走 LruCache + 200px 降采样 + 150ms 快速淡入，
+                        // 快速滑动时不再"全尺寸解码 + 反复重新加载"。
+                        SearchCoverImage(
+                            url = song.picUrl,
                             modifier = Modifier.fillMaxSize()
                         )
                     }
@@ -10285,6 +10691,19 @@ data class ChangelogEntry(val version: String, val items: List<String>)
 
 /** 各版本改动要点（只写项目里真实存在 / 真实修过的内容）。 */
 private val CHANGELOG: List<ChangelogEntry> = listOf(
+    ChangelogEntry(
+        version = "1.3.8",
+        items = listOf(
+            "搜索升级：结果更稳定（失败自动重试+换源），完全同名歌曲置顶显示",
+            "封面加载提速：降采样+内存缓存+滚动预加载，快速滑动不再白屏",
+            "下载修复：下载的歌与点击的歌完全一致（杜绝同名不同曲），已下载文件内嵌封面与歌曲信息",
+            "下载兼容：收藏/历史老数据也能正常下载（自动匹配正确音源）",
+            "悬浮窗：歌曲封面三级缓存加载更快，关闭再打开保持上次位置与滚动位置",
+            "通知图标修正：锁定/解锁状态图标不再颠倒",
+            "界面：管理存储页去除多余悬浮导航，3D 歌单按钮去背景"
+        )
+    ),
+
     ChangelogEntry(
         version = "1.3.7",
         items = listOf(
