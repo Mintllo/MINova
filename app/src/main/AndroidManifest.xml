@@ -46,6 +46,11 @@
         </service>
 
         <service
+            android:name=".FloatingPlayerService"
+            android:exported="false"
+            android:foregroundServiceType="mediaPlayback" />
+
+        <service
             android:name=".MusicNotificationService"
             android:exported="false" />
 

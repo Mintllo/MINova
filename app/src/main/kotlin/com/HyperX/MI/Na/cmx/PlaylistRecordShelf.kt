@@ -417,10 +417,7 @@ import kotlin.math.abs
             translationX = pressS.pull.x * .3f
             translationY = pressS.pull.y * .3f
         }
-            .clip(CircleShape)
-            .background(Color.White.copy(alpha = if (enabled) .14f else .07f))
-            .drawBehind { if (pressS.amount > 0f) drawCircle(Color.White.copy(alpha = .06f * pressS.amount.coerceIn(0f, 1f))) }
-            .border(1.dp, Color.White.copy(alpha = if (enabled) .26f else .12f), CircleShape),
+            .drawBehind { if (pressS.amount > 0f) drawCircle(Color.White.copy(alpha = .06f * pressS.amount.coerceIn(0f, 1f))) },
             contentAlignment = Alignment.Center) { content() }
     }
 }
@@ -449,10 +446,7 @@ import kotlin.math.abs
             translationX = pressS.pull.x * .3f
             translationY = pressS.pull.y * .3f
         }
-        .clip(RoundedCornerShape(50))
-        .background(Color.White.copy(alpha = if (enabled) .14f else .07f))
         .drawBehind { if (pressS.amount > 0f) drawRect(Color.White.copy(alpha = .06f * pressS.amount.coerceIn(0f, 1f))) }
-        .border(1.dp, Color.White.copy(alpha = if (enabled) .38f else .16f), RoundedCornerShape(50))
         .clickable(enabled = enabled, role = androidx.compose.ui.semantics.Role.Button,
             interactionSource = interactions, indication = null, onClick = onClick)
         .padding(horizontal = 10.dp),

@@ -31,8 +31,6 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -71,8 +69,6 @@ private val SegmentedGap = 2.dp
 private const val SegmentedSpringDamping = 0.9f
 private const val SegmentedSpringStiffness = 800f
 
-private val LocalSegmentedRowGap = compositionLocalOf<Dp> { 0.dp }
-
 private fun segmentedTopRadius(index: Int): Dp =
     if (index == 0) SegmentedOuterRadius else SegmentedInnerRadius
 
@@ -91,6 +87,10 @@ fun SegmentedColumn(
     title: String = "",
     content: @Composable ColumnScope.() -> Unit,
 ) {
+    // 1.3.7 审查修复（二次回退）：上一轮把 MD3 模式改成 8dp 留白 + 整行 16dp 圆角后，
+    // 账号页列表和改动前完全不一样了。按用户要求恢复原样（与液态玻璃模式一致的紧凑分组）：
+    // 所有风格统一 spacedBy(2.dp)，不再区分 MD3/液态；行间紧凑相连，整体拼成一个圆角卡片组
+    // （首行顶部 16dp、末行底部 16dp、中间 4dp 内角，见 segmentedTopRadius/BottomRadius）。
     Column(modifier = modifier) {
         if (title.isNotEmpty()) {
             Text(
@@ -101,10 +101,8 @@ fun SegmentedColumn(
                 modifier = Modifier.padding(start = 16.dp, bottom = 8.dp)
             )
         }
-                        CompositionLocalProvider(LocalSegmentedRowGap provides SegmentedGap) {
-            Column(verticalArrangement = Arrangement.spacedBy(0.dp)) {
-                content()
-            }
+        Column(verticalArrangement = Arrangement.spacedBy(SegmentedGap)) {
+            content()
         }
     }
 }
@@ -129,6 +127,9 @@ private fun SegmentedRow(
         disabledContainerColor = container,
         supportingContentColor = MaterialTheme.colorScheme.onSurfaceVariant
     )
+    // 非玻璃行恢复 4dp 内角拼接式（1.3.7 二次回退）：首行顶部 16dp、末行底部 16dp、
+    // 中间 4dp，配合 2dp 紧凑间距拼成一个圆角卡片组 —— 与液态玻璃模式改动前的样子一致；
+    // 不再按行间距切换成整行 16dp（那是上一轮引入的回归，MD3 账号页因此变了样）。
     val shapes = if (hasBackdrop) ListItemDefaults.segmentedShapes(
         index = 0, count = 1
     ) else ListItemDefaults.segmentedShapes(index = index, count = count)
@@ -149,6 +150,10 @@ private fun SegmentedRow(
         modifier = glassModifier,
         colors = colors,
         shapes = shapes,
+        // 图标偏上修复：M3 SegmentedListItem 的默认 verticalAlignment 对高行（标题+摘要）
+        // 会退化为 Alignment.Top（ListItemDefaults.verticalAlignment 断点逻辑），
+        // 这里强制居中，标题+摘要块自身撑满高度不受影响，leading 图标恢复垂直居中。
+        verticalAlignment = Alignment.CenterVertically,
         leadingContent = icon?.let { { Icon(it, null, modifier = Modifier.size(24.dp)) } },
         supportingContent = summary?.let { { Text(it) } },
         trailingContent = trailing,

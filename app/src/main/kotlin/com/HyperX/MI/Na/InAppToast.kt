@@ -22,7 +22,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -88,7 +87,8 @@ fun InAppToastHost() {
             modifier = Modifier
                 .padding(horizontal = 24.dp)
                 .widthIn(max = 320.dp)
-                .shadow(elevation = 10.dp, shape = RoundedCornerShape(18.dp), clip = false)
+                // 用户反馈「正在获取的提示有阴影」：去掉提示胶囊的投影（elevation 阴影），
+                // 只保留纯色黑底胶囊；所有应用内提示（含「正在获取音源」）统一走这里。
                 .background(Color.Black, RoundedCornerShape(18.dp))
                 .padding(horizontal = 18.dp, vertical = 12.dp)
         ) {

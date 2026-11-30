@@ -479,13 +479,13 @@ fun MainProfilePage(
             if (isMd3Style) {
                                 item {
                     SegmentedColumn(title = "更多操作") {
-                        SegmentedNavItem(index = 0, count = 8, icon = Icons.Rounded.Favorite, title = "我的收藏", summary = null, onClick = { onNavigate("favorites") }, trailing = { Icon(Icons.Rounded.ChevronRight, null) })
-                        SegmentedNavItem(index = 1, count = 8, icon = Icons.Rounded.History, title = "历史播放", summary = null, onClick = { onNavigate("history") }, trailing = { Icon(Icons.Rounded.ChevronRight, null) })
-                        SegmentedNavItem(index = 2, count = 8, icon = Icons.Rounded.QueueMusic, title = "歌单", summary = null, onClick = { onNavigate("playlists") }, trailing = { Icon(Icons.Rounded.ChevronRight, null) })
-                        SegmentedNavItem(index = 3, count = 8, icon = Icons.Rounded.EventNote, title = "更新日志", summary = null, onClick = { onNavigate("changelog") }, trailing = { Icon(Icons.Rounded.ChevronRight, null) })
+                        SegmentedNavItem(index = 0, count = 7, icon = Icons.Rounded.Favorite, title = "我的收藏", summary = null, onClick = { onNavigate("favorites") }, trailing = { Icon(Icons.Rounded.ChevronRight, null) })
+                        SegmentedNavItem(index = 1, count = 7, icon = Icons.Rounded.History, title = "历史播放", summary = null, onClick = { onNavigate("history") }, trailing = { Icon(Icons.Rounded.ChevronRight, null) })
+                        SegmentedNavItem(index = 2, count = 7, icon = Icons.Rounded.QueueMusic, title = "歌单", summary = null, onClick = { onNavigate("playlists") }, trailing = { Icon(Icons.Rounded.ChevronRight, null) })
+                        SegmentedNavItem(index = 3, count = 7, icon = Icons.Rounded.EventNote, title = "更新日志", summary = null, onClick = { onNavigate("changelog") }, trailing = { Icon(Icons.Rounded.ChevronRight, null) })
                         SegmentedNavItem(index = 4, count = 7, icon = Icons.Rounded.Info, title = "关于本应用", summary = null, onClick = { onNavigate("about") }, trailing = { Icon(Icons.Rounded.ChevronRight, null) })
-                        SegmentedNavItem(index = 6, count = 8, icon = Icons.Rounded.Storage, title = "管理本地存储", summary = null, onClick = { onNavigate("storage_manage") }, trailing = { Icon(Icons.Rounded.ChevronRight, null) })
-                        SegmentedNavItem(index = 7, count = 8, icon = Icons.Rounded.Feedback, title = "意见反馈", summary = null, onClick = { onNavigate("feedback") }, trailing = { Icon(Icons.Rounded.ChevronRight, null) })
+                        SegmentedNavItem(index = 5, count = 7, icon = Icons.Rounded.Storage, title = "管理本地存储", summary = null, onClick = { onNavigate("storage_manage") }, trailing = { Icon(Icons.Rounded.ChevronRight, null) })
+                        SegmentedNavItem(index = 6, count = 7, icon = Icons.Rounded.Feedback, title = "意见反馈", summary = null, onClick = { onNavigate("feedback") }, trailing = { Icon(Icons.Rounded.ChevronRight, null) })
                     }
                 }
             } else {

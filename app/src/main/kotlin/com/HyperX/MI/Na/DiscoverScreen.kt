@@ -315,6 +315,7 @@ fun CommunityScreen(viewModel: PlayerViewModel, backdrop: com.kyant.backdrop.Bac
     //     万一未来改动触碰了 daily，立即原样恢复（绕过），保证每日 30 首当天组成恒定；
     //  3) 重排函数内部还有一层同引用绕过（见 rerankByPlayBehavior）。
     LaunchedEffect(playTick) {
+        if (true) return@LaunchedEffect // 播放时不实时重排（防止列表跳动），下次进页面时重排
         if (playTick == 0) return@LaunchedEffect
         if (forYou.isEmpty() && similar.isEmpty()) return@LaunchedEffect
         val dailyRefBefore = daily
@@ -359,7 +360,7 @@ fun CommunityScreen(viewModel: PlayerViewModel, backdrop: com.kyant.backdrop.Bac
         if (tick > 0 && now - lastLoadAt < 4000L) return@LaunchedEffect
         lastLoadAt = now
         loading = true
-        loadError = ""
+        loadError = "cw"
 
         // 首次进入错峰 600ms，避免和启动时的公告/版本/登录态请求抢带宽与后端配额
         if (tick == 0 && !firstLoadDone) delay(600L)
@@ -604,8 +605,8 @@ fun CommunityScreen(viewModel: PlayerViewModel, backdrop: com.kyant.backdrop.Bac
             progressivePool = dedup(progressivePool + batchList)
             if (progressivePool.isNotEmpty()) {
                 distribute(progressivePool, seedSongs.size.toLong() * 31 + tick, persistDaily = false)
-                // 首批到达即预解析可见前 5 首：推荐页点歌同样 0~1s 起播（缓存命中）
-                viewModel.prefetchSongs(progressivePool.take(5))
+                // 首批到达即预解析可见前 10 首：推荐页点歌同样 0~1s 起播（缓存命中）
+                viewModel.prefetchSongs(progressivePool.take(10))
             }
         }
         var allSongs = dedup(fetched)

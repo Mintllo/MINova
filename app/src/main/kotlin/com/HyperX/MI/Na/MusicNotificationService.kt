@@ -14,6 +14,11 @@ object PlayerControlBridge {
     @Volatile var onToggle: (() -> Unit)? = null
     @Volatile var onFavorite: (() -> Unit)? = null
     @Volatile var onToggleLyricsLock: (() -> Unit)? = null
+    @Volatile var onSeek: ((Long) -> Unit)? = null
+    @Volatile var onSeekStarted: (() -> Unit)? = null
+    @Volatile var onSeekFinished: ((Long) -> Unit)? = null
+    @Volatile var onToggleLoop: (() -> Unit)? = null
+    @Volatile var onPlaySong: ((Song) -> Unit)? = null
 
     fun prev() = runCatching { onPrev?.invoke() }
     fun next() = runCatching { onNext?.invoke() }

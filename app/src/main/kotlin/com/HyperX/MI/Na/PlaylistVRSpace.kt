@@ -722,22 +722,6 @@ private fun VrHudBar(
             Icon(Icons.AutoMirrored.Rounded.ArrowBack, "返回", tint = Color.White, modifier = Modifier.size(18.dp))
         }
         Spacer(Modifier.weight(1f))
-        Box(
-            Modifier
-                .size(40.dp)
-                .clip(CircleShape)
-                .background(Color.Black.copy(alpha = 0.36f))
-                .border(1.dp, Color.White.copy(alpha = 0.13f), CircleShape)
-                .clickable(
-                    interactionSource = remember { MutableInteractionSource() },
-                    indication = null,
-                    onClick = onDelete
-                ),
-            contentAlignment = Alignment.Center
-        ) {
-            Icon(Icons.Rounded.Delete, "删除", tint = Color.White, modifier = Modifier.size(17.dp))
-        }
-        Spacer(Modifier.width(8.dp))
         Row(
             Modifier
                 .clip(RoundedCornerShape(50))

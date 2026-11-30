@@ -173,6 +173,43 @@ fun songVersionTag(name: String): String {
     return ""
 }
 
+/**
+ * 版本守卫（[strictVersionGuard]）专用的**扩展**版本词表（1.3.7 审查修复：Bootleg 漏网）。
+ *
+ * 背景：用户点「you (混音版 Bootleg)」却播了完全无关的歌 —— [SONG_VERSION_PATTERNS]
+ * 只覆盖 DJ版/Live/翻唱/Remix/伴奏 等常见写法，EDM 圈的另一批版本写法
+ * （Bootleg Remix / VIP Mix / Extended Mix / Radio Edit / Original Mix / Club Mix /
+ * Dub Mix / Acapella / Mashup / Flip / Trap Remix / Future Bass Remix / Hardstyle /
+ * Hardcore / Edit…）不在守卫视野里 → 「同名不同版本」被当成「同名同版本」放行。
+ *
+ * 只给版本守卫用，**不**并入 [SONG_VERSION_PATTERNS]：那份词表还承担
+ * 歌名去修饰（[songBaseTitle]）/ 去重键（[songDedupKey]）等职责，
+ * "edit"/"flip" 这类短词一旦并进去会把普通歌名（Edition、Flipside…）误伤。
+ */
+private val STRICT_VERSION_EXTRA_PATTERNS: List<Pair<String, Regex>> = listOf(
+    // Remix 家族：bootleg(remix) / vip mix / extended mix / radio edit / original mix /
+    // club mix / dub mix / mashup / flip / trap remix / future bass remix / hardstyle /
+    // hardcore / edit 都是「混音版」的变体写法；edit/flip 是高频英文短词，
+    // 用 \b 词边界避免误伤 Edition / Flipside 之类的普通歌名
+    "remix" to Regex(
+        "(?i)(bootleg\\s*remix|bootleg|vip\\s*mix|extended\\s*mix|radio\\s*edit|original\\s*mix|" +
+            "club\\s*mix|dub\\s*mix|trap\\s*remix|future\\s*bass\\s*remix|hardstyle|hardcore|" +
+            "mashup|\\bedit\\b|\\bedits\\b|\\bflip\\b|\\bflips\\b)"
+    ),
+    // Acapella 家族：纯人声版，与「清唱」同类（other）
+    "other" to Regex("(?i)(acapella|a\\s*cappella|阿卡贝拉)"),
+)
+
+/**
+ * 版本守卫用的扩展版本 tag：先查常规词表 [SONG_VERSION_PATTERNS]，
+ * 再用扩展词表 [STRICT_VERSION_EXTRA_PATTERNS] 兜底；`""` = 原唱/无版本修饰。
+ */
+private fun strictGuardVersionTag(name: String): String {
+    songVersionTag(name).takeIf { it.isNotBlank() }?.let { return it }
+    for ((tag, re) in STRICT_VERSION_EXTRA_PATTERNS) if (re.containsMatchIn(name)) return tag
+    return ""
+}
+
 /** 去掉歌名里的版本修饰，得到「基础歌名」，用于版本无关的比较。 */
 fun songBaseTitle(name: String): String {
     var s = name
@@ -587,12 +624,39 @@ object MusicApiClient {
     }
 
     /**
+     * 版本守卫（1.3.7 审查修复：点 A 歌播 B 歌的根源之一）。
+     *
+     * [strictTitleKey] / [songTitleKey] 都会把版本修饰词（DJ版/Live/翻唱/Remix/伴奏/钢琴版…）
+     * 从歌名里剥掉再比较 —— 于是「晴天」和「晴天 (Live)」「晴天 (DJ版)」的标题键完全相等，
+     * 翻唱/DJ 版/Live 版就能顶着同名混进候选。这里补一条硬性规则：
+     *   • **原歌没有版本词、候选有 → 直接跳过**（点原唱绝不能播 DJ/Live/翻唱版）；
+     *   • 双方都有版本词但类别不同（点了 Live 版、候选是 Remix 版）→ 跳过；
+     *   • 原歌本身带版本词、候选是干净原唱 → 放行（同一首歌，原唱是更优解）。
+     *
+     * 1.3.7 二次修复：版本词识别升级为 [strictGuardVersionTag] —— 补上 EDM 圈的
+     * Bootleg / Bootleg Remix / VIP Mix / Extended Mix / Radio Edit / Original Mix /
+     * Club Mix / Dub Mix / Acapella / Mashup / Flip / Trap Remix / Future Bass Remix /
+     * Hardstyle / Hardcore / Edit 等写法（此前 Bootleg 漏网：点「you (混音版 Bootleg)」
+     * 播了完全无关的歌）。守卫语义保持不变：原歌本身带版本词时，**同名同版本**的候选
+     * （如「you (混音版 Bootleg)」→「you (Bootleg)」，同为 remix 类）不会被误杀 ——
+     * 只排除「原歌无版本词但候选有」与「双方版本词类别不同」两种情况。
+     */
+    private fun strictVersionGuard(targetName: String, candName: String): Boolean {
+        val tTag = strictGuardVersionTag(targetName)
+        val cTag = strictGuardVersionTag(candName)
+        if (tTag.isBlank() && cTag.isNotBlank()) return false
+        if (tTag.isNotBlank() && cTag.isNotBlank() && tTag != cTag) return false
+        return true
+    }
+
+    /**
      * 跨源候选的**唯一**准入判定：三重校验全部通过才算「同一首歌」。
      *   ① 歌名归一化后完全相等（[strictTitleKey]）
-     *   ② 歌手有交集，**或其中一方 artist 为空**（很多源返回的 artist 是空的，
-     *      以前这里直接拒绝 → 《精卫》这类歌被判"在免费歌源里没找到"，是误杀）
+     *   ② 歌手有交集；一方 artist 为空时不再无条件放行 —— 还必须有「时长指纹」兜底
+     *      （1.3.7 收紧：否则同名不同歌/翻唱在无歌手、无时长时仅凭歌名混进来）
      *   ③ 双方 duration 都 > 0 时，差值 <= [STRICT_DURATION_TOLERANCE_SEC] 秒
      *      （任一侧为 0 视为"时长未知"，放宽但不优先，见 [durationDeltaSeconds]）
+     *   ④ 版本守卫（[strictVersionGuard]）：原歌没有 DJ/Live/翻唱/Remix 等版本词而候选有 → 丢弃
      * 任何一条不满足 → 直接丢弃（**不存在"仅按歌名相似就通过"的分支**）。
      */
     private fun isStrictSameSong(
@@ -604,13 +668,16 @@ object MusicApiClient {
         val targetKey = strictTitleKey(targetName)
         if (targetKey.isBlank()) return false
         if (strictTitleKey(cand.name) != targetKey) return false
-        // ② 歌手校验：任何一方没有可用的歌手名时不做歌手比对（只靠同名 + 时长兜底）
+        // ④ 版本守卫：点原唱绝不能播 DJ 版/Live 版/翻唱
+        if (!strictVersionGuard(targetName, cand.name)) return false
+        // ② 歌手校验（收紧）：歌手必须能对上；一方缺失时至少要有时长指纹兜底
         val candArtistTokens = strictArtistTokens(cand.artist)
         val targetArtistTokens = strictArtistTokens(targetArtist)
-        if (candArtistTokens.isNotEmpty() && targetArtistTokens.isNotEmpty() &&
-            !strictArtistIntersect(cand.artist, targetArtist)
-        ) return false
+        val artistOk = candArtistTokens.isNotEmpty() && targetArtistTokens.isNotEmpty() &&
+            strictArtistIntersect(cand.artist, targetArtist)
         val delta = durationDeltaSeconds(cand.duration, targetDurationSec)
+        if (!artistOk && (delta == null || delta > STRICT_DURATION_TOLERANCE_SEC)) return false
+        // ③ 时长指纹
         if (delta != null && delta > STRICT_DURATION_TOLERANCE_SEC) return false
         return true
     }
@@ -622,16 +689,20 @@ object MusicApiClient {
      *   ② 歌手交集**强制命中**（与第一轮不同：一方 artist 为空不再放行 —— 日文/小众歌
      *      的同名不同人极多，宁可不播也不错播）
      *   ③ 双方 duration 都 > 0 时，差值 <= [VERSION_DURATION_TOLERANCE_SEC]（版本时长可能不同）
+     *   ④ 版本守卫（[strictVersionGuard]）：原歌没有版本词而候选带 DJ/Live/翻唱/Remix → 丢弃
+     *      （1.3.7 收紧：以前「点原唱 → 播同名 Live 版」就是从这一轮漏出去的）
      * 用途：第一轮严格同版本没命中时，跨平台找「同一首歌的其它版本」（如 Faded (即刻电音版) → 酷我的 Faded）。
      */
     private fun isSameSongOtherVersion(
         cand: PlaylistSong,
+        targetName: String,
         targetArtist: String,
         targetDurationSec: Long,
         targetBaseKey: String,
     ): Boolean {
         if (targetBaseKey.isBlank()) return false
         if (songTitleKey(cand.name.substringBefore("/")) != targetBaseKey) return false
+        if (!strictVersionGuard(targetName, cand.name)) return false
         val candArtistTokens = strictArtistTokens(cand.artist)
         val targetArtistTokens = strictArtistTokens(targetArtist)
         if (candArtistTokens.isEmpty() || targetArtistTokens.isEmpty()) return false
@@ -652,12 +723,15 @@ object MusicApiClient {
      */
     private fun isSameSongVersionClass(
         cand: PlaylistSong,
+        targetName: String,
         targetArtist: String,
         targetDurationSec: Long,
         targetBaseKey: String,
     ): Boolean {
         if (targetBaseKey.isBlank()) return false
         if (songTitleKey(cand.name.substringBefore("/")) != targetBaseKey) return false
+        // 版本守卫（1.3.7 收紧）：点了 Live 版不能拿 Remix 版充数 —— 双方版本词必须同类
+        if (!strictVersionGuard(targetName, cand.name)) return false
         if (strictArtistTokens(cand.artist).isEmpty() || strictArtistTokens(targetArtist).isEmpty()) return false
         if (!strictArtistIntersect(cand.artist, targetArtist)) return false
         val delta = durationDeltaSeconds(cand.duration, targetDurationSec)
@@ -700,7 +774,10 @@ object MusicApiClient {
         for (kw in strictSearchKeywords(name, artist)) {
             val found = runCatching { searchSongs(kw, MusicSource.fromName(own)) }.getOrNull().orEmpty()
             found.firstOrNull {
-                strictTitleKey(it.name) == key && strictArtistIntersect(it.artist, artist) && it.duration > 0L
+                // 版本守卫（1.3.7）：别把 Live/DJ 版的时长当成原唱的时长指纹 ——
+                // 指纹错了会把真原唱拒掉、把时长接近的同名版本放进来
+                strictTitleKey(it.name) == key && strictVersionGuard(name, it.name) &&
+                    strictArtistIntersect(it.artist, artist) && it.duration > 0L
             }?.let { return it.duration }
         }
         return 0L
@@ -757,11 +834,11 @@ object MusicApiClient {
             android.util.Log.i("MINova-HTTP", "strictResolve round=1(strict) hit src=" + it.source + " id=" + it.id)
             return it
         }
-        // 第二轮：同歌不同版本（基准歌名 + 歌手交集 + 时长差 <= 10s；跳过第一轮已试过的候选）
+        // 第二轮：同歌不同版本（基准歌名 + 歌手交集 + 时长差 <= 10s + 版本守卫；跳过第一轮已试过的候选）
         attempt(
             pool.values.filter {
                 val k = it.src + "|" + it.song.id
-                !tried.contains(k) && isSameSongOtherVersion(it.song, artist, targetDurationSec, baseKey)
+                !tried.contains(k) && isSameSongOtherVersion(it.song, name, artist, targetDurationSec, baseKey)
             }
         )?.let {
             alternateVersionHit = true
@@ -774,7 +851,7 @@ object MusicApiClient {
             attempt(
                 pool.values.filter {
                     val k = it.src + "|" + it.song.id
-                    !tried.contains(k) && isSameSongVersionClass(it.song, artist, targetDurationSec, baseKey)
+                    !tried.contains(k) && isSameSongVersionClass(it.song, name, artist, targetDurationSec, baseKey)
                 }
             )?.let {
                 alternateVersionHit = true
@@ -961,7 +1038,7 @@ object MusicApiClient {
             val r2 = orderCandidates(
                 pool.values.filter {
                     val k = it.src + "|" + it.song.id
-                    k !in r1Keys && isSameSongOtherVersion(it.song, artist, target, baseKey)
+                    k !in r1Keys && isSameSongOtherVersion(it.song, name, artist, target, baseKey)
                 }
             )
             (r1 + r2).forEach { push(it.song.id, it.src, it.song.name) }

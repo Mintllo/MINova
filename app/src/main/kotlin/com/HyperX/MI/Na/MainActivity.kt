@@ -222,7 +222,10 @@ import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicLong
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
@@ -835,8 +838,10 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
      */
     // ────────────────────────── 记住上次播放 ──────────────────────────
     //
-    // 记录最后一首歌与播放进度，重启应用后恢复。默认关闭，用户可在设置或首次引导里打开。
-    // 恢复时不自动播放（避免一进应用就外放），点播放会从上次的进度继续。
+    // 记录最后一首歌、进度与播放队列，重启应用后恢复。默认关闭，用户可在设置或首次引导里打开。
+    // 1.3.7 行为：恢复时**自动续播**上次的歌并 seek 到断点（重进应用 = 接着听）。
+    // 旧实现只回填 _currentSong 不建播放器：mediaPlayer 仍为 null，togglePlayPause 里
+    // `mediaPlayer ?: return` 直接吞掉点击 → 「记录播放重进应用一直不播放、点播放也没反应」。
 
     private val _rememberLast = MutableStateFlow(false)
     val rememberLast: StateFlow<Boolean> = _rememberLast
@@ -859,7 +864,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    /** 保存当前歌曲 + 进度（开关关闭时直接跳过，不写盘）。 */
+    /** 保存当前歌曲 + 进度 + 播放队列（开关关闭时直接跳过，不写盘）。 */
     fun savePlaybackState() {
         if (!_rememberLast.value) return
         val s = _currentSong.value ?: return
@@ -873,6 +878,26 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             put("picUrl", s.picUrl)
             put("source", s.source)
             put("fileName", s.fileName)
+            // 恢复时区分「播着被杀」与「手动暂停收尾」：仅前者自动续播。
+            // 「建了播放器但还没 prepared」（解析/缓冲中，_isPlaying 仍为 false）也记为播着：
+            // 自动续播在加载阶段被杀时，重进应用照样自动续播，不会把半路状态记成「暂停」。
+            val mpNow = mediaPlayer
+            put("playing", _isPlaying.value || (mpNow != null && !preparedFlag))
+            // 播放队列一并记录：恢复后「下一首/上一首」不脱队（封顶 100 首防记录膨胀）
+            val q = org.json.JSONArray()
+            _playQueue.value.take(100).forEach { t ->
+                q.put(org.json.JSONObject().apply {
+                    put("id", t.id)
+                    put("name", t.name)
+                    put("artist", t.artist)
+                    put("album", t.album)
+                    put("duration", t.duration)
+                    put("picUrl", t.picUrl)
+                    put("source", t.source)
+                    put("fileName", t.fileName)
+                })
+            }
+            put("queue", q)
         }
         resumePrefs(ctx).edit()
             .putString("song", o.toString())
@@ -880,7 +905,35 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             .apply()
     }
 
-    /** 启动时恢复：把上次的歌与进度放回播放器（不自动播放）。 */
+    /** 从恢复记录里解析播放队列（<2 首视为无队列）；旧记录没有该字段返回 null。 */
+    private fun parseSavedQueue(o: org.json.JSONObject): List<Song>? = runCatching {
+        val arr = o.optJSONArray("queue") ?: return null
+        val list = mutableListOf<Song>()
+        for (i in 0 until arr.length()) {
+            val t = arr.optJSONObject(i) ?: continue
+            val qid = t.optString("id")
+            if (qid.isBlank()) continue
+            list.add(
+                Song(
+                    id = qid,
+                    name = t.optString("name"),
+                    artist = t.optString("artist"),
+                    album = t.optString("album", ""),
+                    duration = t.optLong("duration", 0L),
+                    picUrl = t.optString("picUrl", ""),
+                    fileName = t.optString("fileName", ""),
+                    source = t.optString("source", ""),
+                )
+            )
+        }
+        if (list.size >= 2) list else null
+    }.getOrNull()
+
+    /**
+     * 启动时恢复：把上次的歌与进度放回播放器并**自动续播**。
+     * 1.3.7：恢复即 playSong(song, queue)，onPrepared 里 applyPendingSeek 把播放器
+     * seek 到保存的断点 —— 重进应用接着播，进度条也不会停在 0。
+     */
     fun restorePlaybackState(ctx: android.content.Context) {
         val p = resumePrefs(ctx)
         _rememberLast.value = p.getBoolean("enabled", false)
@@ -899,12 +952,28 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             fileName = o.optString("fileName", ""),
             source = o.optString("source", ""),
         )
+        val pos = p.getLong("position", 0L)
         _currentSong.value = song
         _duration.value = song.duration * 1000L
-        val pos = p.getLong("position", 0L)
         _currentPosition.value = pos
         pendingSeekSongId = song.id
         pendingSeekMs = pos
+        // 悬浮窗进度条同步（问题 6）：恢复后（播放器还没建）面板也要显示断点进度，而不是 0
+        FloatingPlayerState.currentSong = song
+        FloatingPlayerState.positionMs = pos
+        FloatingPlayerState.durationMs = song.duration * 1000L
+        // 播放队列恢复：旧记录没有 queue 字段 → null，playSong 内部自动收编/单曲播放。
+        // 队列先无条件回填 _playQueue：暂停退出的场景这里不会调 playSong，
+        // 用户点播放时 togglePlayPause 才能把原队列带进 playSong（下一首/上一首不脱队）。
+        val queue = parseSavedQueue(o)
+        if (!queue.isNullOrEmpty()) _playQueue.value = queue
+        // 自动续播：旧记录没有 playing 标记默认续播；上次是手动暂停收尾则只恢复不响（点播放即续）。
+        // 恢复即强制走 playSong 重建播放器并播放（不能只回填 _currentSong/_currentPosition ——
+        // 那样 mediaPlayer 仍为 null，「播放」键也只能走重建路径）。playSong 的同曲去重守卫
+        // 在 mediaPlayer == null 时会放行，不会拦掉这次恢复播放；onPrepared 里
+        // applyPendingSeek 会 seek 到上面记录的断点。
+        val wasPlaying = o.optBoolean("playing", true)
+        if (wasPlaying) playSong(song, queue)
     }
 
     /** 播放器准备完毕时应用"上次进度"。只对上次那首歌生效。 */
@@ -1264,6 +1333,9 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
 
         /** 下一首预解析直链的保鲜期（ms）。 */
         private const val PREFETCH_TTL_MS = 5 * 60_000L
+
+        /** 预解析单首（队列下 3 首并行）的解析超时（ms）：后台跑给足时间，但绝不无限等。 */
+        private const val PREFETCH_RESOLVE_TIMEOUT_MS = 20_000L
     }
 
     private fun sha256(input: String): String {
@@ -1424,7 +1496,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             mediaPlayer = MediaPlayer().apply {
                 setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
                 setOnPreparedListener { mp ->
-                    applyPendingSeek(mp); mp.start(); _isPlaying.value = true; _duration.value = mp.duration.toLong(); startProgressTracking(); updateMediaSession(true) }
+                    applyPendingSeek(mp); mp.start(); _isPlaying.value = true; _duration.value = mp.duration.toLong(); refreshMediaSessionDuration(mp.duration.toLong()); startProgressTracking(); updateMediaSession(true) }
                 setOnCompletionListener { if (!_isLooping.value) playNext() else { seekTo(0); it.start(); _isPlaying.value = true } }
                 setOnErrorListener { _, _, _ -> _toastMessage.value = "播放失败"; _isPlaying.value = false; true }
                 try { setDataSource(musicFile.absolutePath); prepareAsync() } catch (_: Exception) { _toastMessage.value = "无法播放本地文件" }
@@ -1495,6 +1567,9 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             releasePlayer()
             try {
                 val url = run {
+                    // 0') 音源缓存命中：这首以前成功解析并完整播过 → 直接复用（0 请求起播）
+                    val memoUrl = takeResolvedUrl(song)?.url
+                    if (!memoUrl.isNullOrBlank()) return@run memoUrl
                     // 0) 与 playSong 统一：先走 resolveFastUrl 完整解析链（后端 Cookie 完整地址 +
                     // 串流代理 + 跨源严格匹配候选）——VIP 歌只有这条链能拿到完整版直链。
                     // 歌单路径此前漏了这一步，只剩同源快路 + 免费源轮询，netease VIP 必挂。
@@ -1562,9 +1637,15 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                             "ready to play in " + (System.currentTimeMillis() - playStartedAt) + "ms (playlist) song=" + song.name
                         )
                         mp.start()
+                        // 完整版确认（时长不是试听片段）→ 提交进音源缓存，歌单里再点同一首歌 0 请求起播
+                        val actMs = mp.duration.toLong()
+                        val expMs = if (song.duration > 0L) song.duration * 1000L else 0L
+                        if (actMs > 0L && (expMs <= 0L || actMs >= expMs * 6 / 10)) putResolvedUrl(song, url, "")
                         playFailStreak = 0
                         _isPlaying.value = true
                         _duration.value = mp.duration.toLong()
+                        // prepare 完成：用播放器真实毫秒时长刷新媒体会话元数据（时长是系统进度条的分母）
+                        refreshMediaSessionDuration(mp.duration.toLong())
                         startProgressTracking()
                         updateMediaSession(true)
                         // 起播成功：试听计数归零，并预解析「下一首」直链（自动切歌零等待）
@@ -1573,6 +1654,9 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                     }
                     setOnCompletionListener { if (!_isLooping.value) playNext() }
                     setOnErrorListener { player, _, _ ->
+                        // 歌曲已通过其他路径在播（预解析/后台重试已接管）→ 忽略这次陈旧错误，
+                        // 不提示「无音源」也不跳歌（修复：歌曲开始播放后又弹「没有音源」）
+                        if (songAlreadySounding(song)) return@setOnErrorListener true
                         _isPlaying.value = false
                         playFailStreak++
                         if (playFailStreak >= 3) {
@@ -1597,6 +1681,8 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                 // 切歌时上个协程被取消属正常流程，不能当播放失败提示
                 throw e
             } catch (e: Exception) {
+                // 歌曲已通过其他路径在播 → 静默放弃这条失败路径，不提示不置停
+                if (songAlreadySounding(song)) return@launch
                 _toastMessage.value = if (e.message == "NO_FREE_SOURCE")
                     "这首在免费音源里没找到，已跳过"
                 else "播放失败：" + (e.message ?: "未知错误")
@@ -1670,61 +1756,70 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     private fun currentQueue(): List<Song> =
         _playQueue.value.ifEmpty { _fallbackQueue.value }.ifEmpty { _searchResults.value }
 
-    /** 队列里的下一首（取法与 [playNext] 完全一致）。 */
-    private fun nextInQueue(cur: Song): Song? {
-        val q = currentQueue()
-        if (q.size < 2) return null
-        val i = q.indexOfFirst { it.id == cur.id }
-        return (if (i >= 0) q[(i + 1) % q.size] else q.firstOrNull())?.takeIf { it.id != cur.id }
-    }
+    /** 预解析并发去重：同一首歌同一时刻只发起一次解析（3 首并行 + 快速切歌时防重复请求）。 */
+    private val prefetchInFlight: MutableSet<String> =
+        java.util.Collections.synchronizedSet(mutableSetOf<String>())
 
     /**
-     * 预解析**下一首**的直链并缓存：当前歌一出声就发起。
-     * 自动切歌时先查缓存 → 直接开播，不用再等网络（「自动切歌要等很久」的根治办法）。
+     * 预解析**接下来 3 首**的直链并缓存（1.3.7 扩大范围：原来只预解析下一首）。
+     * 当前歌一出声就发起，3 首**并行**解析（async/await，谁先回来谁先落缓存），
+     * 结果全部进 [prefetchedPlays] —— 用户连续听歌时，队列里往后的 3 首全部秒播
+     * （自动切歌先查缓存 0 网络等待，这是「获取音乐时间太久」的根治手段）。
+     * 解析统一走 [MusicApiClient.resolveFastUrl] 完整链：与 playSong 首选路径同源，
+     * netease 歌拿到的是串流代理直链（prepare ~1s），不会把慢直链塞进缓存。
      * 失败/超时静默忽略：这只是优化，自动切歌仍有正常解析兜底。
      */
     private fun prefetchNext(cur: Song) {
-        val next = nextInQueue(cur) ?: return
+        val q = currentQueue()
+        if (q.isEmpty()) return
+        // 取队列当前位置 +1/+2/+3（循环队列取模；当前歌不在队列里则从队首开始取）。
+        // LinkedHashSet 去重 + 排除当前歌：小队列（2~3 首）取模会绕回产生重复项。
+        val startIdx = q.indexOfFirst { it.id == cur.id }
+        val upcoming = LinkedHashSet<Song>()
+        for (step in 1..3) {
+            val idx = if (startIdx >= 0) (startIdx + step) % q.size else (step - 1) % q.size
+            val t = q.getOrNull(idx) ?: continue
+            if (t.id.isNotBlank() && t.id != cur.id) upcoming.add(t)
+        }
+        if (upcoming.isEmpty()) return
+        val immediateNext = upcoming.first()
+        // 不取消上一个预解析协程：3 首并行解析各自写缓存，快速切歌时上一批往往已解析大半，
+        // 取消只会白白丢掉已发出的请求；重复解析由 prefetchInFlight 去重挡住。
+        prefetchJob = viewModelScope.launch {
+            kotlinx.coroutines.coroutineScope {
+                upcoming.map { next ->
+                    async { prefetchOne(next, warmUp = next === immediateNext) }
+                }.forEach { it.await() }
+            }
+        }
+    }
+
+    /** 解析单首进预解析缓存；warmUp=true 且命中快 CDN 源时顺带预缓冲连接（只对紧邻的下一首做）。 */
+    private suspend fun prefetchOne(next: Song, warmUp: Boolean) {
         val key = prefetchKey(next)
         if (prefetchedPlays.containsKey(key)) return
-        prefetchJob?.cancel()
-        prefetchJob = viewModelScope.launch {
-            val own = next.source.trim().lowercase()
-            var src = own
-            var url: String? = null
-            // ① 只有"快 CDN"才直接用同源同 id；网易云这类慢源留给下面的跨源严格搜索
-            if (own in FAST_CDN_SOURCES && next.id.isNotBlank()) {
-                url = kotlinx.coroutines.withTimeoutOrNull(PLAY_FAST_TIMEOUT_MS) {
-                    runCatching { MusicApiClient.resolveSongUrl(next.id, own) }.getOrNull()
+        if (!prefetchInFlight.add(key)) return
+        try {
+            val fr = runCatching {
+                kotlinx.coroutines.withTimeoutOrNull(PREFETCH_RESOLVE_TIMEOUT_MS) {
+                    MusicApiClient.resolveFastUrl(next.id, next.name, next.artist, next.source, next.duration)
                 }
-            }
-            // ② 跨源严格搜索（kuwo/kugou 在前；歌名归一化相等 + 歌手交集或一方为空 + 时长差 ≤3s）
-            if (url.isNullOrBlank()) {
-                val rp = kotlinx.coroutines.withTimeoutOrNull(PLAY_STRICT_TOTAL_BUDGET_MS) {
-                    runCatching {
-                        MusicApiClient.resolveOrigin(next.id, next.name, next.artist, next.source, next.duration)
-                    }.getOrNull()
-                }
-                if (rp != null) { url = rp.url; src = rp.source }
-            }
-            // ③ 最后手段：慢源自己的直链（跨源确实找不到时才用，避免"整首放不出来"）
-            if (url.isNullOrBlank() && own.isNotBlank() && next.id.isNotBlank()) {
-                url = kotlinx.coroutines.withTimeoutOrNull(PLAY_FAST_TIMEOUT_MS) {
-                    runCatching { MusicApiClient.resolveSongUrl(next.id, own) }.getOrNull()
-                }
-                if (!url.isNullOrBlank()) src = own
-            }
-            val u = url
+            }.getOrNull()
+            val u = fr?.play?.url
             if (!u.isNullOrBlank() && u.startsWith("http")) {
-                if (prefetchedPlays.size > 12) prefetchedPlays.clear()
+                val src = fr.play.source
+                // 缓存上限放宽到 24：预解析范围扩大到 3 首 + 列表预解析 10 首，12 会互相挤掉
+                if (prefetchedPlays.size > 24) prefetchedPlays.clear()
                 prefetchedPlays[key] = PrefetchedPlay(u, src, System.currentTimeMillis())
                 android.util.Log.i(
                     "MINova-Play",
-                    "prefetched next src=" + src + " fastCdn=" + (src in FAST_CDN_SOURCES) + " song=" + next.name
+                    "prefetched(queued +3) src=" + src + " fastCdn=" + (src in FAST_CDN_SOURCES) + " song=" + next.name
                 )
                 // 预缓冲：只 prepare 不 start，把这条 URL 的连接 / 首段数据先热好（慢源不预热，省流量）
-                if (src in FAST_CDN_SOURCES) warmUpUrl(next, u)
+                if (warmUp && src in FAST_CDN_SOURCES) warmUpUrl(next, u)
             }
+        } finally {
+            prefetchInFlight.remove(key)
         }
     }
 
@@ -1761,7 +1856,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     /**
-     * 列表预解析（杀手锏）：搜索/推荐结果**渲染时**后台并发预解析前 5 首的直链，
+     * 列表预解析（杀手锏）：搜索/推荐结果**渲染时**后台并发预解析前 10 首的直链，
      * 结果进 [prefetchedPlays] 缓存 —— 用户点任何一首可见歌 0~1s 起播（缓存命中）。
      * 每首歌走 [MusicApiClient.resolveFastUrl]（自身源快 CDN 直取 1 请求为主力，无搜索风暴）。
      */
@@ -1770,7 +1865,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             .filter { it.id.isNotBlank() }
             .distinctBy { prefetchKey(it) }
             .filter { prefetchedPlays[prefetchKey(it)] == null }
-            .take(5)
+            .take(10)
             .toList()
         if (targets.isEmpty()) return
         viewModelScope.launch(Dispatchers.IO) {
@@ -1782,7 +1877,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                         }.getOrNull()
                         val u = fr?.play?.url
                         if (!u.isNullOrBlank() && u.startsWith("http")) {
-                            if (prefetchedPlays.size > 12) prefetchedPlays.clear()
+                            if (prefetchedPlays.size > 24) prefetchedPlays.clear()
                             prefetchedPlays[prefetchKey(song)] = PrefetchedPlay(u, fr.play.source, System.currentTimeMillis())
                             android.util.Log.i("MINova-Play", "prefetched(list) src=" + fr.play.source + " song=" + song.name)
                         }
@@ -1898,8 +1993,10 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    /** 启动/重启播放器加载指定地址 */
-    private fun startPrepare(url: String): Boolean = runCatching {
+    /** 启动/重启播放器加载指定地址（src：该直链所属音源，仅用于出声后写入音源缓存与日志） */
+    private fun startPrepare(url: String, src: String = ""): Boolean = runCatching {
+        lastStartUrl = url
+        lastStartSrc = src
         mediaPlayer?.reset()
         mediaPlayer?.setDataSource(url)
         preparedFlag = false
@@ -1907,6 +2004,15 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         mediaPlayer?.prepareAsync()
         startPrepareWatchdog()
     }.isSuccess
+
+    /**
+     * 「无音源」提示护栏：目标歌曲已通过其他路径开始出声（预解析接续 / 后台重试接续 / 缓存快路径）
+     * 时返回 true —— 失败回调（重试协程、候选轮换、陈旧 onError）此时不得再弹
+     * 「暂无免费音源」类 toast，也不得自动跳歌，否则表现为「明明在播却提示没音源」。
+     */
+    private fun songAlreadySounding(song: Song): Boolean =
+        (_currentSong.value?.id == song.id && _isPlaying.value) ||
+            (FloatingPlayerState.currentSong?.id == song.id && FloatingPlayerState.isPlaying)
 
     /**
      * 秒死候选轮换（onError / 错歌检测共用）：依次试下一个候选（最多 3 个、各 2.5s），
@@ -1930,10 +2036,12 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                         "MINova-Play",
                         "candidate rotate -> candidate " + playCandidateIdx + " src=" + cand.source + " song=" + song.name
                     )
-                    rotated = startPrepare(u)
+                    rotated = startPrepare(u, cand.source)
                 }
             }
             if (!rotated) {
+                // 歌曲已通过其他路径在播（预解析/后台重试接续）→ 不弹「无音源」也不跳歌
+                if (songAlreadySounding(song)) return@launch
                 playFailStreak++
                 if (playFailStreak < 3) {
                     _toastMessage.value = "该歌曲暂无免费音源，已跳过"
@@ -1992,6 +2100,52 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     /** 「自动点一下播放」兜底定时器：起播后若迟迟未出声，自动补一次手动播放的那一下 */
     private var autoPlayKickJob: kotlinx.coroutines.Job? = null
 
+    // ── 音源结果缓存（根治「无音源」，LRU 上限 200 条）──
+    /**
+     * 根因：go-music-api 偶发首请求返回空/超时（服务端缓存或时序问题，稍后再请求就能命中），
+     * 旧逻辑在解析失败分支直接 toast「暂无音源」+ 跳下一首 —— 服务端一次抖动就永远错过这首歌。
+     * 修复：① 解析成功且确认完整版出声的直链写入 LRU 缓存（key 与 prefetchedPlays 同款 id|source，
+     *          因为后端 id 只在平台内唯一，必须带 source 才不会串歌）；
+     *       ② 再点同一首歌 0 请求直接起播；③ 失败不再立刻跳歌，改为后台逐源重试（startSourceRetryLoop）。
+     */
+    private data class ResolvedUrl(val url: String, val source: String, val at: Long)
+    private val resolvedUrlCache = object : LinkedHashMap<String, ResolvedUrl>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ResolvedUrl>?): Boolean = size > 200
+    }
+
+    /** 缓存直链的可信期：直链有效期一般远大于 30 分钟，过期作废重解，避免拿死链反复试错 */
+    private val resolvedUrlTtlMs = 30 * 60_000L
+
+    /** 记住一条解析成功（且确认能正常播放）的直链 */
+    private fun putResolvedUrl(song: Song, url: String, source: String) {
+        if (song.id.isBlank() || !url.startsWith("http")) return
+        synchronized(resolvedUrlCache) {
+            resolvedUrlCache[prefetchKey(song)] = ResolvedUrl(url, source, System.currentTimeMillis())
+        }
+    }
+
+    /** 取缓存的直链：过期/非法一律作废并移除 */
+    private fun takeResolvedUrl(song: Song): ResolvedUrl? {
+        val key = prefetchKey(song)
+        val hit = synchronized(resolvedUrlCache) { resolvedUrlCache[key] } ?: return null
+        if (System.currentTimeMillis() - hit.at > resolvedUrlTtlMs || !hit.url.startsWith("http")) {
+            synchronized(resolvedUrlCache) { resolvedUrlCache.remove(key) }
+            return null
+        }
+        return hit
+    }
+
+    /** 最近一次 startPrepare 的直链/源：onPrepared 确认完整版真正出声后才提交进音源缓存
+     *  （试听片段、错歌防护命中的流绝不入库，防止缓存住坏链导致后续播放永远走错）。 */
+    private var lastStartUrl: String = ""
+    private var lastStartSrc: String = ""
+
+    /** 「无音源」后台重试协程：前台解析失败后每 3 秒重解一次（最多 5 次），成功自动接续播放 */
+    private var sourceRetryJob: kotlinx.coroutines.Job? = null
+    /** 同一首歌最多自动重试 2 轮（每轮 5 次）：防止「重试成功→再点又失败→又重试」的乒乓循环 */
+    private var retryRoundSongId: String = ""
+    private var retryRoundCount = 0
+
     fun playSong(song: Song, queueParam: List<Song>? = null) {
         playStartedAt = System.currentTimeMillis()
         // 未显式带队列时自动收编：点的是搜索结果里的歌 → 沿用搜索结果做队列（与 playExternalSong 同款）。
@@ -2029,10 +2183,15 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         }
         // 新歌开始：先取消旧看门狗，避免上一首的看门狗误伤这一首
         cancelPlaybackWatchdogs()
+        // 同时取消上一首的「无音源」后台重试：新歌已接管，旧重试循环没有存在意义
+        sourceRetryJob?.cancel()
         // 立即反馈：先同步更新 UI，避免等待网络造成“点击无反应”
         _isPlaying.value = false
         _currentSong.value = song
-        _currentPosition.value = 0
+        // 断点续播：恢复路径的 pendingSeek 已带断点 → 进度条直接显示断点位置，
+        // 不先归 0（否则「重进应用恢复播放」期间进度条从 0 开始、prepared 后才跳回断点）。
+        _currentPosition.value =
+            if (pendingSeekSongId == song.id && pendingSeekMs > 0L) pendingSeekMs else 0L
         _duration.value = song.duration * 1000L
         _currentLyrics.value = LyricData()
         _lyricsSettled.value = false
@@ -2062,6 +2221,14 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                 }
             }
             updateMediaMetadata(song)
+            // 起播等待反馈（用户反馈「获取音乐太久像没反应」）：直链 1.5s 还没就绪就提示一句，
+            // 让等待可感知；出声/切歌后由守卫拦截不误弹；playJob 取消时本协程一并取消。
+            launch {
+                kotlinx.coroutines.delay(1_500L)
+                if (_currentSong.value?.id == song.id && !preparedFlag && audioStartedAt == 0L) {
+                    _toastMessage.value = "正在获取音源，请稍候…"
+                }
+            }
             val isLoggedInAndHasQuota = _isLoggedIn.value && _remainingQuota.value > 0
             mediaPlayer = MediaPlayer().apply {
                 setAudioAttributes(
@@ -2148,6 +2315,9 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                     _duration.value = actual
                     startProgressTracking()
                     updateMediaSession(true)
+                    // 完整版确认出声 → 把这条直链提交进音源缓存（再点同一首歌 0 请求起播）。
+                    // 试听片段/错歌防护命中不会走到这里，所以入库的链一定是验证过的。
+                    if (lastStartUrl.startsWith("http")) putResolvedUrl(song, lastStartUrl, lastStartSrc)
                     // 拿到完整版：计数归零，并为「下一首」预解析直链（自动切歌零等待）
                     previewRetryCount = 0
                     playFailStreak = 0
@@ -2206,6 +2376,8 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                                     // 会先钳制到新流 duration-5s 内再 seekTo → 从中断处继续，而不是从 0 重播。
                                     pendingSeekSongId = song.id
                                     pendingSeekMs = resumePos
+                                    lastStartUrl = u
+                                    lastStartSrc = ""
                                     player.setDataSource(u)
                                     player.prepareAsync()
                                     // 重解后的 prepare 同样可能挂在死链上 → 重启 prepare 看门狗
@@ -2228,7 +2400,10 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                     }
                     neteaseFallbackTried = true
                     try {
-                        player.setDataSource(apiService.getFallbackUrl(song.id))
+                        val fbUrl = apiService.getFallbackUrl(song.id)
+                        lastStartUrl = fbUrl
+                        lastStartSrc = "netease"
+                        player.setDataSource(fbUrl)
                         player.prepareAsync()
                         // 兜底直链同样可能永不 prepared → 重启 prepare 看门狗
                         preparedFlag = false
@@ -2272,6 +2447,9 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             playSources = listOf("netease", "kugou", "qq", "kuwo", "migu", "qianqian")
             // 优先用「上一首播放时预解析的下一首直链」：自动切歌零等待
             val cached = takePrefetched(song)
+            // 音源结果缓存命中：这首以前成功解析并完整播过 → 直接复用直链（0 请求起播）。
+            // 这是「无音源」根治的一半：服务端首解偶发返回空，但只要成功过一次就永远有底。
+            val memo = takeResolvedUrl(song)
             if (cached != null) {
                 // 缓存已经覆盖了这个源，换源时跳过它，避免拿同一个试听片段反复重试
                 playSources = playSources.filter { it != cached.source.lowercase() }
@@ -2282,18 +2460,71 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             rotationAttempts = 0
             audioStartedAt = 0L
             playCandidateIdx = 0
-            val fast = runCatching {
-                kotlinx.coroutines.withTimeoutOrNull(12_000) {
+            // ── 1.3.7 解析失败自动重试：resolveFastUrl 全链（自身源直取 + 跨源候选 + 串流代理）
+            // 拿不到直链时不再立即判「无音源」。服务端偶发慢响应实测会超过 12 秒
+            // （第一次超时、稍后重试就命中服务端缓存）→ 单次解析超时放宽到 20 秒；
+            // 第 1 次失败 → 先查预解析缓存（等待期间后台 prefetch 可能已把本曲解析好落缓存），
+            // 没有 → 只等 1 秒重试一次（不再前台 3 连试拖长无响应时间）；
+            // 重试也失败才落到下方后台重试（startSourceRetryLoop）/ 跳歌分支 —— 跳歌决策被推迟，
+            // 能播的歌不会因为一次解析超时就被跳掉。
+            // 重试就跑在本 playJob 协程里：用户切到别的歌时 playSong 顶部的 playJob?.cancel()
+            // 会连同重试一起取消；每次 delay 醒来后再校验当前歌 id，双保险不会给旧歌误播。
+            // 音源缓存命中（预解析或已验证直链）时跳过前台全链解析：0 请求直接起播，
+            // 省掉 2~20s 网络等待；候选列表在下方后台补全（供秒死轮换）。
+            var fast = if (cached != null || memo != null) null else runCatching {
+                kotlinx.coroutines.withTimeoutOrNull(20_000) {
                     MusicApiClient.resolveFastUrl(song.id, song.name, song.artist, song.source, song.duration)
                 }
             }.getOrNull()
-            playCandidates = fast?.candidates.orEmpty()
-            if (playCandidates.isEmpty() && song.id.isNotBlank()) {
-                // 极端兜底：连解析器都没给出候选 —— 用自身源占位，轮换至少还有一次机会
-                playCandidates = listOf(PlayCandidate(song.id, song.source.trim().lowercase().ifBlank { "netease" }, song.name))
+            var firstUrl = ""
+            var firstSrc = ""
+            var resolveAttempt = 0
+            while (true) {
+                resolveAttempt++
+                playCandidates = fast?.candidates.orEmpty()
+                if (playCandidates.isEmpty() && song.id.isNotBlank()) {
+                    // 极端兜底：连解析器都没给出候选 —— 用自身源占位，轮换至少还有一次机会
+                    playCandidates = listOf(PlayCandidate(song.id, song.source.trim().lowercase().ifBlank { "netease" }, song.name))
+                }
+                // 每轮重试前顺带再查一次预解析缓存：等待期间上一首触发的后台预解析（prefetchNext）
+                // 可能刚好把本曲解析好落进缓存 —— 即用户反馈「切回来又能播」的那条路径，
+                // 现在不用切歌也能吃到缓存。
+                val attemptCached = cached ?: takePrefetched(song)
+                if (cached == null && attemptCached != null) {
+                    // 与首取缓存同款处理：缓存已覆盖该源，换源时跳过它，避免同一试听片段反复重试
+                    playSources = playSources.filter { it != attemptCached.source.lowercase() }
+                    ownSourceTried = true
+                }
+                // 同上：非网易云绝不用网易云 outer 兜底，宁可判为"没找到"
+                // 取链优先级：本曲预解析 → 已验证音源缓存（memo）→ 现场全链解析 → netease outer 兜底
+                val f = fast
+                firstSrc = ""
+                firstUrl = attemptCached?.url?.also { firstSrc = attemptCached.source }
+                    ?: memo?.url?.also { firstSrc = memo.source }
+                    ?: f?.play?.url?.also { lastResolvedSource = f.play.source; firstSrc = f.play.source }
+                    ?: if (song.source.equals("netease", ignoreCase = true)) apiService.getFallbackUrl(song.id) else ""
+                if (firstSrc.isBlank() && firstUrl.startsWith("http")) firstSrc = "netease"
+                if (firstUrl.isNotBlank() || resolveAttempt >= 2 || song.id.isBlank()) break
+                // 首次解析失败且预解析缓存未命中：提示 → 等 1 秒（给后台 prefetch / 服务端缓存
+                // 一点时间）→ 只重试一次；重试也失败才交由下方后台重试/跳歌逻辑处理
+                _toastMessage.value = "正在重试获取音源…"
+                android.util.Log.w(
+                    "MINova-Play",
+                    "resolve empty, retry #" + resolveAttempt + " song=" + song.name + " origin=" + song.source
+                )
+                kotlinx.coroutines.delay(1_000L)
+                if (_currentSong.value?.id != song.id) return@launch
+                // 已通过其他路径出声（后台重试接续/缓存快路径）→ 不再重解重播，
+                // 也不再弹「正在重试获取音源…」——避免打断已经开始的播放
+                if (songAlreadySounding(song)) return@launch
+                fast = runCatching {
+                    kotlinx.coroutines.withTimeoutOrNull(20_000) {
+                        MusicApiClient.resolveFastUrl(song.id, song.name, song.artist, song.source, song.duration)
+                    }
+                }.getOrNull()
             }
-            if (fast?.cheapOwn == true) {
-                // 便宜路径（自身源直取）命中：后台补全跨源候选，供秒死轮换使用（不阻塞起播）
+            if (fast == null || fast.cheapOwn == true) {
+                // 便宜路径（自身源直取 / 预解析 / 音源缓存直取）命中：后台补全跨源候选，供秒死轮换使用（不阻塞起播）
                 launch(Dispatchers.IO) {
                     val full = runCatching {
                         kotlinx.coroutines.withTimeoutOrNull(6_000) {
@@ -2303,32 +2534,42 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                     if (full.isNotEmpty() && _currentSong.value?.id == song.id) playCandidates = full
                 }
             }
-            // 同上：非网易云绝不用网易云 outer 兜底，宁可判为"没找到"
-            val firstUrl = cached?.url
-                ?: fast?.play?.url?.also { lastResolvedSource = fast.play.source }
-                ?: if (song.source.equals("netease", ignoreCase = true)) apiService.getFallbackUrl(song.id) else ""
-            // 起播链路计时：cached=true 表示用的是上一首播放时预解析好的直链（0 网络等待）
+            // 起播链路计时：cached/memo=true 表示用的是预解析/音源缓存直链（0 网络等待）
             android.util.Log.i(
                 "MINova-Play",
                 "url ready in " + (System.currentTimeMillis() - playStartedAt) + "ms cached=" + (cached != null) +
-                    " used=" + (if (cached != null) cached.source else lastResolvedSource) +
+                    " memo=" + (memo != null) +
+                    " used=" + (when { cached != null -> cached.source; memo != null -> memo.source; else -> lastResolvedSource }) +
                     " origin=" + song.source + " song=" + song.name
             )
-            val ok = firstUrl.isNotBlank() && startPrepare(firstUrl)
+            // 起播前记下直链与源：onPrepared 确认完整版出声后提交进音源缓存（见 onPrepared）
+            val ok = firstUrl.isNotBlank() && startPrepare(firstUrl, firstSrc)
             // strictResolve 第二轮「同歌不同版本」命中 → 一次性提示（读后即清，绝不重复弹）
             if (firstUrl.isNotBlank() && MusicApiClient.takeAlternateVersionHit()) {
                 AppToast.show("已为你匹配同歌曲其他版本")
             }
             if (firstUrl.isBlank()) {
-                // 用户方案：这首找不到就继续切下一首（连续 3 首失败才停，避免狂跳）
-                playFailStreak++
-                if (playFailStreak < 3) {
-                    // 明确文案：跨源严格/版本轮 + 串流代理都没找到（网易电台/小众内容属此类）
-                    _toastMessage.value = "该歌曲暂无免费音源，已跳过"
-                    playNext()
+                // ── 「无音源」根治：前台 2 次重试仍空 → 不再立刻判死+跳歌 ──
+                // go-music-api 偶发持续返回空（服务端缓存/时序问题，稍后即可命中，用户实测「切回来又能播」）。
+                // 现在交后台协程接手：每 3 秒换路径重解（全链 → 跨源严格 → netease outer），最多 5 次；
+                // 期间保持「正在获取音源/正在重试」提示；成功且用户还停在这首歌 → playSong 自动接续起播；
+                // 5 次全败才回落旧逻辑（提示 + 跳下一首，连续 3 首失败停止自动跳）。
+                // 同一首歌最多自动重试 2 轮，防止「重试成功→再点又失败→又重试」的乒乓循环。
+                if (retryRoundSongId != song.id) { retryRoundSongId = song.id; retryRoundCount = 0 }
+                retryRoundCount++
+                if (retryRoundCount <= 2) {
+                    startSourceRetryLoop(song, queue)
                 } else {
-                    _toastMessage.value = "连续多首找不到可用音源，已停止自动跳过"
-                    _isPlaying.value = false
+                    // 歌曲已通过其他路径在播（预解析/后台重试接续）→ 不弹「无音源」也不跳歌
+                    if (songAlreadySounding(song)) return@launch
+                    playFailStreak++
+                    if (playFailStreak < 3) {
+                        _toastMessage.value = "该歌曲暂无免费音源，已跳过"
+                        playNext()
+                    } else {
+                        _toastMessage.value = "连续多首找不到可用音源，已停止自动跳过"
+                        _isPlaying.value = false
+                    }
                 }
                 return@launch
             }
@@ -2368,18 +2609,94 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    /**
+     * 「无音源」后台重试（根治）：前台 2 次重试仍拿不到直链时由本协程接手，
+     * 每 3 秒重解一次、最多 5 次，且每次**换路径**（与首解走的后端缓存不同，专治
+     * 「第一次返回空、第二次就好」的服务端时序问题）：
+     *  ① resolveFastUrl 全链（自身源直取 + 跨源候选 + 串流代理）
+     *  ② resolveOrigin 跨源严格搜索
+     *  ③（仅 netease）outer 兜底接口
+     * 成功 → 直链写入音源缓存（putResolvedUrl），且用户还停在这首歌（没切走、没在播别的）
+     * → playSong(song, queue) 自动接续起播（playSong 会先命中刚写入的缓存，0 请求起播）；
+     * 5 次全败 → 回落旧逻辑（提示 + 跳下一首，连续 3 首失败停止自动跳）。
+     */
+    private fun startSourceRetryLoop(song: Song, queue: List<Song>?) {
+        sourceRetryJob?.cancel()
+        sourceRetryJob = viewModelScope.launch(Dispatchers.IO) {
+            for (attempt in 1..5) {
+                delay(3_000L)
+                // 用户已经切走 / 已经有声音（例如手动点了别的歌）→ 放弃这次后台重试
+                if (_currentSong.value?.id != song.id || songAlreadySounding(song)) return@launch
+                val hit = run {
+                    val fr = runCatching {
+                        kotlinx.coroutines.withTimeoutOrNull(10_000) {
+                            MusicApiClient.resolveFastUrl(song.id, song.name, song.artist, song.source, song.duration)
+                        }
+                    }.getOrNull()
+                    fr?.play?.url?.takeIf { it.startsWith("http") }?.let { return@run it }
+                    val rp = runCatching {
+                        kotlinx.coroutines.withTimeoutOrNull(8_000) {
+                            MusicApiClient.resolveOrigin(song.id, song.name, song.artist, song.source, song.duration)
+                        }
+                    }.getOrNull()
+                    rp?.url?.takeIf { it.startsWith("http") }?.let { return@run it }
+                    if (song.source.equals("netease", ignoreCase = true)) {
+                        runCatching {
+                            kotlinx.coroutines.withTimeoutOrNull(6_000) { apiService.getFallbackUrl(song.id) }
+                        }.getOrNull()?.takeIf { it.startsWith("http") }?.let { return@run it }
+                    }
+                    null
+                }
+                if (hit != null) {
+                    // 命中即入库：即使这次没自动接播（用户切走了），下次点这首歌也 0 请求秒播
+                    putResolvedUrl(song, hit, "")
+                    android.util.Log.i("MINova-Play", "bg retry: resolved on attempt " + attempt + " song=" + song.name)
+                    withContext(Dispatchers.Main) {
+                        if (_currentSong.value?.id == song.id && !_isPlaying.value) playSong(song, queue)
+                    }
+                    return@launch
+                }
+            }
+            // 5 次全败：回落旧的跳歌逻辑（连续 3 首失败才停，避免狂跳）
+            withContext(Dispatchers.Main) {
+                if (_currentSong.value?.id != song.id || songAlreadySounding(song)) return@withContext
+                playFailStreak++
+                if (playFailStreak < 3) {
+                    _toastMessage.value = "该歌曲暂无免费音源，已跳过"
+                    playNext()
+                } else {
+                    _toastMessage.value = "连续多首找不到可用音源，已停止自动跳过"
+                    _isPlaying.value = false
+                }
+            }
+        }
+    }
+
     fun togglePlayPause() {
-        val mp = mediaPlayer ?: return
-        if (mp.isPlaying) {
+        val mp = mediaPlayer
+        if (mp == null) {
+            // 「记住上次播放」恢复后（还没建播放器）：点播放 = 从上次的歌继续 ——
+            // 重建播放器走完整解析，onPrepared 里 applyPendingSeek 自动 seek 到断点。
+            // 旧实现这里直接 return → 恢复后播放键永远没反应。
+            // 带上当前队列（恢复场景已在 restorePlaybackState 回填），「下一首/上一首」不脱队。
+            _currentSong.value?.let { playSong(it, _playQueue.value.ifEmpty { null }) }
+            return
+        }
+        if (runCatching { mp.isPlaying }.getOrDefault(false)) {
             mp.pause()
             _isPlaying.value = false
+            FloatingPlayerState.isPlaying = false
             progressJob?.cancel()
             updateMediaSession(false)
         } else if (_currentSong.value != null) {
-            mp.start()
-            _isPlaying.value = true
-            startProgressTracking()
-            updateMediaSession(true)
+            // 播放器可能还在解析/后台重试（idle 态，还没 setDataSource）：start() 会抛
+            // IllegalStateException，绝不能让它崩 —— 静默忽略，等解析/重试成功后自动接续起播。
+            if (runCatching { mp.start() }.isSuccess) {
+                _isPlaying.value = true
+                FloatingPlayerState.isPlaying = true
+                startProgressTracking()
+                updateMediaSession(true)
+            }
         }
     }
 
@@ -2432,6 +2749,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
 
     fun toggleLooping() {
         _isLooping.value = !_isLooping.value
+        FloatingPlayerState.isLooping = _isLooping.value
         mediaPlayer?.isLooping = _isLooping.value
     }
 
@@ -2456,12 +2774,25 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
 
     private fun startProgressTracking() {
         progressJob?.cancel()
+        var sessionSyncTick = 0
         progressJob = viewModelScope.launch {
             while (true) {
                 mediaPlayer?.let {
-                    if (it.isPlaying) {
+                    val playing = runCatching { it.isPlaying }.getOrDefault(false)
+                    if (playing) {
                         _currentPosition.value = it.currentPosition.toLong()
                         updateLyricIndex(it.currentPosition.toLong())
+                    }
+                    // 悬浮窗歌曲列表：轻量同步进度/时长/播放态
+                    FloatingPlayerState.positionMs = it.currentPosition.toLong()
+                    FloatingPlayerState.durationMs = runCatching { it.duration.toLong() }.getOrDefault(0L)
+                    FloatingPlayerState.isPlaying = playing
+                    // Bug 2/3：系统媒体会话进度同步。播放/暂停切换由 updateMediaSession 负责，
+                    // 这里每 20 跳（250ms × 20 = 5s）用当前位置校准一次 PlaybackState，
+                    // 两次校准之间由 speed=1f 让系统自动推算 —— 通知栏/系统媒体进度不再恒 0。
+                    if (playing && ++sessionSyncTick >= 20) {
+                        sessionSyncTick = 0
+                        syncPlaybackState(true, it.currentPosition.toLong())
                     }
                 }
                 delay(250)
@@ -2512,10 +2843,29 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
 
     private fun updateMediaSession(playing: Boolean) {
         if (!::mediaSession.isInitialized) return
-        val s = if (playing) PlaybackStateCompat.STATE_PLAYING else PlaybackStateCompat.STATE_PAUSED
+        syncPlaybackState(playing, _currentPosition.value)
+        mediaSession.isActive = playing
+        FloatingLyricsState.isPlaying = playing
+        // 播放/暂停状态变化时刷新通知按钮
+        lastNotifSong?.let { postMediaNotification(it, playing) }
+    }
+
+    /**
+     * 只更新 MediaSession 的 PlaybackState（播放态 + 位置），不重发通知 —— 供进度循环低频同步用。
+     * Bug 2/3 根因之一：此前 PlaybackState 只在播放/暂停切换时 set 一次，播放过程中位置从不更新，
+     * 系统媒体界面/通知栏进度条拿到的永远是切换瞬间的位置（常为 0）。
+     * 修复：播放态 speed=1f，系统在两次同步之间按速度自动推算进度；这里每 5 秒校准一次真实位置；
+     * 暂停态 speed=0f 立即冻结（旧代码暂停也传 1f，系统会把暂停时的位置继续往前推算）。
+     */
+    private fun syncPlaybackState(playing: Boolean, positionMs: Long) {
+        if (!::mediaSession.isInitialized) return
         mediaSession.setPlaybackState(
             PlaybackStateCompat.Builder()
-                .setState(s, _currentPosition.value, 1f)
+                .setState(
+                    if (playing) PlaybackStateCompat.STATE_PLAYING else PlaybackStateCompat.STATE_PAUSED,
+                    positionMs,
+                    if (playing) 1f else 0f
+                )
                 .setActions(
                     PlaybackStateCompat.ACTION_PLAY or
                     PlaybackStateCompat.ACTION_PAUSE or
@@ -2525,10 +2875,6 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                 )
                 .build()
         )
-        mediaSession.isActive = playing
-        FloatingLyricsState.isPlaying = playing
-        // 播放/暂停状态变化时刷新通知按钮
-        lastNotifSong?.let { postMediaNotification(it, playing) }
     }
 
         private var notifChannelReady = false
@@ -2611,17 +2957,36 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                 notifAction(ctx, 4, MusicNotificationService.ACTION_FAVORITE)
             )
             b.addAction(
-                if (FloatingLyricsPrefs.isLocked(ctx)) R.drawable.ic_notif_unlock else R.drawable.ic_notif_lock,
+                // Bug 修复：图标表示当前锁定状态（已锁定→上锁图标，未锁定→解锁图标），此前画反了
+                if (FloatingLyricsPrefs.isLocked(ctx)) R.drawable.ic_notif_lock else R.drawable.ic_notif_unlock,
                 if (FloatingLyricsPrefs.isLocked(ctx)) "解锁歌词" else "锁定歌词",
                 notifAction(ctx, 5, MusicNotificationService.ACTION_TOGGLE_LYRICS_LOCK)
             )
             val mgr = ctx.getSystemService(android.content.Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
+            syncFloatingPlayer()
             mgr.notify(8802, b.build())
         } catch (_: Exception) { }
     }
 
     /** 最近一次用于通知的歌曲（切歌/暂停刷新通知用） */
     private var lastNotifSong: Song? = null
+
+    /** 悬浮窗歌曲列表：把当前播放上下文同步给悬浮窗（切歌/收藏/历史变化时调用）。 */
+    private fun syncFloatingPlayer() {
+        FloatingPlayerState.currentSong = _currentSong.value
+        FloatingPlayerState.queue = _playQueue.value
+        FloatingPlayerState.favorites = _favorites.value
+        FloatingPlayerState.history = _historyList.value
+        FloatingPlayerState.favoriteIds = _favorites.value.map { it.id }.toSet()
+        FloatingPlayerState.isLooping = _isLooping.value
+        // 进度/时长同步（问题 6）：恢复播放状态后悬浮窗进度条直接显示断点进度。
+        // 注意单位：库里的 song.duration 是「秒」，FloatingPlayerState.durationMs 是毫秒 ——
+        // 旧代码直接赋值秒数，面板总时长与进度比例都算错。
+        FloatingPlayerState.positionMs = _currentPosition.value
+        _currentSong.value?.let { s ->
+            if (FloatingPlayerState.durationMs <= 0L) FloatingPlayerState.durationMs = s.duration * 1000L
+        }
+    }
 
     private fun updateMediaMetadata(song: Song) {
         bumpPlayCount(song)
@@ -2647,7 +3012,9 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                         .putString(MediaMetadataCompat.METADATA_KEY_TITLE, song.name)
                         .putString(MediaMetadataCompat.METADATA_KEY_ARTIST, song.artist)
                         .putString(MediaMetadataCompat.METADATA_KEY_ALBUM, song.album)
-                        .putLong(MediaMetadataCompat.METADATA_KEY_DURATION, song.duration)
+                        // 注意：song.duration 是「秒」，METADATA_KEY_DURATION 要毫秒 ——
+                        // 直接填秒会让系统媒体进度条分母错误、恒显示 0。
+                        .putLong(MediaMetadataCompat.METADATA_KEY_DURATION, song.duration * 1000L)
                         .putBitmap(MediaMetadataCompat.METADATA_KEY_ALBUM_ART, coverBmp)
                         .build()
                 )
@@ -2658,7 +3025,30 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                 .putString(MediaMetadataCompat.METADATA_KEY_TITLE, song.name)
                 .putString(MediaMetadataCompat.METADATA_KEY_ARTIST, song.artist)
                 .putString(MediaMetadataCompat.METADATA_KEY_ALBUM, song.album)
-                .putLong(MediaMetadataCompat.METADATA_KEY_DURATION, song.duration)
+                // 同上：秒 → 毫秒
+                .putLong(MediaMetadataCompat.METADATA_KEY_DURATION, song.duration * 1000L)
+                .build()
+        )
+    }
+
+    /**
+     * prepare 完成后用播放器真实时长（毫秒）刷新 METADATA_KEY_DURATION。
+     * song.duration 是秒（精度只有 1s），mp.duration 才是流的真实毫秒时长；
+     * 不刷新的话系统媒体进度条在 VBR/时长取整 songs 上会与实际进度偏差。
+     * 保留旧元数据里的封面，避免刷新时长把已加载的专辑图冲掉。
+     */
+    private fun refreshMediaSessionDuration(durationMs: Long) {
+        if (!::mediaSession.isInitialized) return
+        val song = lastNotifSong ?: _currentSong.value ?: return
+        val prevArt = runCatching { mediaSession.controller.metadata }
+            .getOrNull()?.getBitmap(MediaMetadataCompat.METADATA_KEY_ALBUM_ART)
+        mediaSession.setMetadata(
+            MediaMetadataCompat.Builder()
+                .putString(MediaMetadataCompat.METADATA_KEY_TITLE, song.name)
+                .putString(MediaMetadataCompat.METADATA_KEY_ARTIST, song.artist)
+                .putString(MediaMetadataCompat.METADATA_KEY_ALBUM, song.album)
+                .putLong(MediaMetadataCompat.METADATA_KEY_DURATION, durationMs)
+                .apply { prevArt?.let { putBitmap(MediaMetadataCompat.METADATA_KEY_ALBUM_ART, it) } }
                 .build()
         )
     }
@@ -2678,7 +3068,54 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
 
     fun register(username: String, password: String, nickname: String, onResult: (Boolean, String) -> Unit) { viewModelScope.launch(Dispatchers.IO) { try { val json = JSONObject().apply { put("username", username); put("password", password); put("nickname", nickname) }; val conn = URL("${API_BASE_URL}/api/v1/auth/register").openConnection() as HttpURLConnection; conn.requestMethod = "POST"; conn.setRequestProperty("Content-Type", "application/json"); conn.doOutput = true; conn.connectTimeout = 10000; conn.readTimeout = 10000; conn.outputStream.write(json.toString().toByteArray()); conn.outputStream.flush(); conn.outputStream.close(); val code = conn.responseCode; val stream = if (code in 200..299) conn.inputStream else (conn.errorStream ?: conn.inputStream); val text = stream.bufferedReader().readText(); conn.disconnect(); val response = JSONObject(text); if (code in 200..299) { authToken = response.getString("token"); saveTokenToFile(authToken); val u = response.getJSONObject("user"); val userInfo = UserInfo(u.getLong("id"), u.getString("username"), u.getString("nickname"), u.optString("avatar_url", "").ifBlank { u.optString("avatar", "") }, u.optInt("quota", 50), u.optLong("reset_time", 0) * 1000); _currentUser.value = userInfo; _remainingQuota.value = userInfo.quota; _nextResetTime.value = userInfo.resetTime; _isLoggedIn.value = true; saveUserInfoToFile(userInfo); MusicApiClient.refreshUserId(getApplication()); syncPlaylists(); withContext(Dispatchers.Main) { onResult(true, "注册成功") } } else { val errText = conn.errorStream?.bufferedReader()?.readText() ?: text; val errJson = try { JSONObject(errText) } catch (_: Exception) { null }; val errMsg = (errJson?.optJSONObject("error")?.optString("message") ?: errJson?.optString("message") ?: errJson?.optString("error")).orEmpty().ifBlank { when (code) { 401 -> "用户名或密码错误"; 409 -> "该用户名已被注册"; 423, 429 -> "尝试过于频繁，请稍后再试"; else -> "注册失败，请稍后重试" } }; withContext(Dispatchers.Main) { onResult(false, errMsg) } } } catch (e: Exception) { withContext(Dispatchers.Main) { onResult(false, "网络错误") } } } }
 
-    fun uploadAvatar(context: Context, uri: Uri) { viewModelScope.launch(Dispatchers.IO) { try { val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return@launch; val boundary = "----FormBoundary${System.currentTimeMillis()}"; val url = URL("${API_BASE_URL}/api/v1/me/avatar"); val conn = url.openConnection() as HttpURLConnection; conn.requestMethod = "POST"; conn.setRequestProperty("Authorization", "Bearer $authToken"); conn.setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary"); conn.doOutput = true; conn.connectTimeout = 15000; conn.readTimeout = 15000; conn.outputStream.use { out -> out.write("--$boundary\r\n".toByteArray()); out.write("Content-Disposition: form-data; name=\"avatar\"; filename=\"avatar.jpg\"\r\n".toByteArray()); out.write("Content-Type: image/jpeg\r\n\r\n".toByteArray()); out.write(bytes); out.write("\r\n--$boundary--\r\n".toByteArray()); out.flush() }; if (conn.responseCode == 200) { val text = conn.inputStream.bufferedReader().readText(); val resp = JSONObject(text); avatarUri = uri; _currentUser.value = _currentUser.value?.copy(avatar = resp.getString("avatar")); _currentUser.value?.let { saveUserInfoToFile(it) }; withContext(Dispatchers.Main) { AppToast.show("上传成功") } }; conn.disconnect() } catch (e: Exception) { withContext(Dispatchers.Main) { AppToast.show("上传失败") } } } }
+    /**
+     * 上传头像到业务后端（POST /api/v1/me/avatar）。
+     *
+     * 协议要点（与后端 internal/handlers/me.go readImageUpload 对齐）：
+     *  - 服务端只接受「原始图片字节作为请求体」或「JSON data_url」，**明确拒绝 multipart/form-data**；
+     *    旧实现发 multipart 直接 400，服务端从未收到头像 —— 表现为"上传成功但退出重进就没了"
+     *    （其实成功提示来自本地选图的即时预览，服务端根本没存）。
+     *  - 成功响应是完整 Me 对象（User 字段平铺在顶层），头像字段名是 `avatar_url`（可能是
+     *    PUBLIC_BASE_URL 拼好的完整 URL，也可能是 /uploads/xxx 相对路径，avatarModelUrl 都兼容）。
+     */
+    fun uploadAvatar(context: Context, uri: Uri) {
+        viewModelScope.launch(Dispatchers.IO) {
+            var conn: HttpURLConnection? = null
+            try {
+                val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                    ?: run { withContext(Dispatchers.Main) { AppToast.show("读取图片失败") }; return@launch }
+                conn = URL("${API_BASE_URL}/api/v1/me/avatar").openConnection() as HttpURLConnection
+                conn.requestMethod = "POST"
+                conn.setRequestProperty("Authorization", "Bearer $authToken")
+                // 直接以原始字节为请求体；服务端按文件魔数识别 png/jpg/webp/gif，与该头无关
+                conn.setRequestProperty("Content-Type", "application/octet-stream")
+                conn.doOutput = true
+                conn.connectTimeout = 15000
+                conn.readTimeout = 15000
+                conn.outputStream.use { it.write(bytes) }
+                val code = conn.responseCode
+                if (code == 200) {
+                    val text = conn.inputStream.bufferedReader().readText()
+                    val resp = JSONObject(text)
+                    val avatarPath = resp.optString("avatar_url", resp.optString("avatar", ""))
+                    avatarUri = uri
+                    _currentUser.value = _currentUser.value?.copy(avatar = avatarPath)
+                    _currentUser.value?.let { saveUserInfoToFile(it) }
+                    withContext(Dispatchers.Main) { AppToast.show("上传成功") }
+                } else {
+                    val errText = conn.errorStream?.bufferedReader()?.readText().orEmpty()
+                    val errMsg = runCatching {
+                        JSONObject(errText).optJSONObject("error")?.optString("message")
+                    }.getOrNull().orEmpty().ifBlank { "上传失败（$code）" }
+                    withContext(Dispatchers.Main) { AppToast.show(errMsg) }
+                }
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) { AppToast.show("上传失败") }
+            } finally {
+                runCatching { conn?.disconnect() }
+            }
+        }
+    }
 
 fun useQuota(): Boolean {
         return true
@@ -2695,25 +3132,56 @@ fun watchAd(activity: android.app.Activity) {
      *
      * 触发时机：登录 / 注册成功、启动时已登录、以及歌单发生增删改之后。
      * 未登录时直接跳过（歌单是账号级数据）。
+     *
+     * 并发防护：sync 拉取云端快照 → 合并 → 整个列表落盘，耗时数秒；若与删除歌单并发，
+     * 旧同步会用"删除前"的快照把刚删的歌单写回本地（表现为「删了又回来」）。所以：
+     *  1. 每次同步先领一个自增代数号，落盘前校验自己仍是最新代数，过期结果直接丢弃；
+     *  2. 全部同步串行过同一把锁，保证"删除 → 收敛同步"能压住还在跑的旧同步。
      */
+    private val playlistSyncMutex = Mutex()
+    private val playlistSyncGeneration = AtomicLong(0)
+
     fun syncPlaylists() {
         if (!_isLoggedIn.value || authToken.isBlank()) return
+        val myGen = playlistSyncGeneration.incrementAndGet()
         viewModelScope.launch(Dispatchers.IO) {
-            try {
-                val ctx = getApplication<Application>()
-                val local = PlaylistStore.load(ctx)
-                val merged = PlaylistCloudSync.sync(ctx, authToken, local) ?: return@launch
-                PlaylistStore.save(ctx, merged)
-            } catch (_: Exception) {
-                // 同步失败不影响本地使用，静默跳过
+            playlistSyncMutex.withLock {
+                try {
+                    // 已有更新的同步/删除接管了状态，这次过期同步不许再落盘
+                    if (myGen != playlistSyncGeneration.get()) return@launch
+                    val ctx = getApplication<Application>()
+                    val local = PlaylistStore.load(ctx)
+                    val merged = PlaylistCloudSync.sync(ctx, authToken, local) ?: return@withLock
+                    if (myGen != playlistSyncGeneration.get()) return@withLock
+                    PlaylistStore.save(ctx, merged)
+                } catch (_: Exception) {
+                    // 同步失败不影响本地使用，静默跳过
+                }
             }
         }
     }
 
-    fun deletePlaylistCloud(playlist: PlaylistInfo) {
-        if (!_isLoggedIn.value || authToken.isBlank()) return
+    /**
+     * 删除云端歌单，并在删除完成后触发一次收敛同步。
+     *
+     * 本地删除在 UI 层已先行执行；这里把云端删除放进与 syncPlaylists 相同的锁里，
+     * 删除成功后再跑一次全新同步：把并发旧同步可能写回的本地残留清掉，
+     * 也保证云端删除已生效后不会再被下行同步还原（防止「删了又回来」）。
+     */
+    fun deletePlaylistCloud(playlist: PlaylistInfo, onDone: (() -> Unit)? = null) {
+        if (!_isLoggedIn.value || authToken.isBlank()) { onDone?.invoke(); return }
         viewModelScope.launch(Dispatchers.IO) {
-            PlaylistCloudSync.delete(getApplication(), authToken, playlist)
+            playlistSyncMutex.withLock {
+                try {
+                    val ctx = getApplication<Application>()
+                    // 锁内再删一次本地：压掉并发旧同步可能刚写回的复活数据
+                    PlaylistStore.delete(ctx, playlist.id)
+                    PlaylistCloudSync.delete(ctx, authToken, playlist)
+                } catch (_: Exception) {
+                }
+            }
+            syncPlaylists()
+            withContext(Dispatchers.Main) { onDone?.invoke() }
         }
     }
 
@@ -2863,6 +3331,7 @@ fun watchAd(activity: android.app.Activity) {
                 val localOnly = _favorites.value.filter { it.id !in serverIds }
                 localOnly.forEach { s -> runCatching { pushFavoriteToServer(s) } }
                 _favorites.value = (list + localOnly).distinctBy { it.id }
+        syncFloatingPlayer()
                 saveFavoritesCache()
             } catch (e: Exception) {
                 android.util.Log.e("MINova", "loadFavorites error", e)
@@ -2881,6 +3350,7 @@ fun watchAd(activity: android.app.Activity) {
                 if (_favorites.value.none { it.id == song.id }) {
                     _favorites.value = listOf(song) + _favorites.value
                     saveFavoritesCache()
+                    syncFloatingPlayer()
                 }
                 _toastMessage.value = if (ok) "已收藏" else "已收藏（本地，登录后同步）"
             }
@@ -2891,6 +3361,7 @@ fun watchAd(activity: android.app.Activity) {
         // 本地立刻生效（离线/未登录也一致），登录时再同步删除服务端
         _favorites.value = _favorites.value.filter { it.id != songId }
         saveFavoritesCache()
+        syncFloatingPlayer()
         if (!_isLoggedIn.value || authToken.isBlank()) { _toastMessage.value = "已取消收藏"; return }
         viewModelScope.launch(Dispatchers.IO) {
             val ok = try {
@@ -2938,6 +3409,7 @@ fun loadHistory() {
                     )
                 }
                 _historyList.value = list
+        syncFloatingPlayer()
             } catch (_: Exception) {}
         }
     }
@@ -2993,7 +3465,14 @@ private fun addPlayHistory(song: Song) {
 
     fun logout() { authToken = ""; deleteTokenFile(); deleteUserInfoFile(); avatarUri = null; _isLoggedIn.value = false; _currentUser.value = null; _nextResetTime.value = 0L; _favorites.value = emptyList(); _historyList.value = emptyList(); MusicApiClient.refreshUserId(getApplication()) }
 
-    override fun onCleared() { super.onCleared(); releasePlayer(); if (::mediaSession.isInitialized) mediaSession.release() }
+    // Activity 真正销毁（退出应用）时先补一次最终存档再拆播放器：
+    // 5 秒周期存档最多可能落后 5 秒，退出瞬间的最新进度/播放态以这里为准。
+    override fun onCleared() {
+        runCatching { savePlaybackState() }
+        super.onCleared()
+        releasePlayer()
+        if (::mediaSession.isInitialized) mediaSession.release()
+    }
 
     fun savePreferences() {
         prefs.edit()
@@ -3055,6 +3534,19 @@ private fun addPlayHistory(song: Song) {
             // 刷新通知以更新图标
             lastNotifSong?.let { postMediaNotification(it, true) }
         }
+        // 悬浮窗歌曲列表：进度/循环/选歌
+        PlayerControlBridge.onSeek = { seekTo(it) }
+        PlayerControlBridge.onSeekStarted = { pauseTrackingForDrag() }
+        PlayerControlBridge.onSeekFinished = { resumeTrackingAfterDrag(it) }
+        PlayerControlBridge.onToggleLoop = { toggleLooping() }
+        PlayerControlBridge.onPlaySong = { song ->
+            // 悬浮窗首点 bug 修复：只要面板带来了队列（哪怕不含这首歌）都显式传入，
+            // 绝不走 playSong(song) 无队列路径 —— 无队列时 VM 的自动收编会拿搜索结果
+            // （可能为空）换掉队列，表现为悬浮窗首点选歌直接「没有找到歌源」。
+            val q = FloatingPlayerState.currentSourceList
+            if (q.isNotEmpty() && q.any { it.id == song.id }) playSong(song, q)
+            else playSong(song, if (q.isNotEmpty()) q else null)
+        }
         mediaSession = MediaSessionCompat(application, "MusicPlayer"); mediaSession.setFlags(MediaSessionCompat.FLAG_HANDLES_MEDIA_BUTTONS or MediaSessionCompat.FLAG_HANDLES_TRANSPORT_CONTROLS); mediaSession.setPlaybackState(pb.build())
         mediaSession.setCallback(object : MediaSessionCompat.Callback() { override fun onPlay() { togglePlayPause() }; override fun onPause() { togglePlayPause() }; override fun onSkipToNext() { playNext() }; override fun onSkipToPrevious() { playPrevious() }; override fun onSeekTo(pos: Long) { seekTo(pos) } })
         authToken = loadTokenFromFile()
@@ -3063,6 +3555,21 @@ private fun addPlayHistory(song: Song) {
 
         // 「记住上次播放」：启动恢复一次，之后每 5 秒存一次进度（开关关闭时内部直接跳过）
         runCatching { restorePlaybackState(application) }
+        // 悬浮窗首点 bug 修复：此前 syncFloatingPlayer 只在切歌/收藏/历史变化（postMediaNotification
+        // 等）时调用，App 启动后没播过歌 FloatingPlayerState 就是空的 → 直接开悬浮面板时
+        // 收藏/队列全空、首点选歌走无队列路径而失败。VM init 末尾同步一次，保证面板一开就有数据。
+        syncFloatingPlayer()
+        // 悬浮球自启修复（1.3.7 问题 8）：此前悬浮窗服务只在设置页开关时拉起，用户重启 App 后
+        // 球不出现，要进设置把开关关一次再开。现在启动时若开关开着且已有悬浮窗权限就直接拉起。
+        // VM init 在 Activity 前台阶段执行（主线程），startForegroundService 合法；runCatching 兜底
+        // 权限被系统回收等极端情况，绝不让自启失败影响 App 启动。
+        runCatching {
+            if (FloatingPlayerPrefs.isEnabled(application) &&
+                android.provider.Settings.canDrawOverlays(application)
+            ) {
+                FloatingPlayerService.start(application)
+            }
+        }
         viewModelScope.launch {
             while (true) {
                 delay(5_000)
@@ -4654,10 +5161,10 @@ fun MusicSearchTab(
             if (searchSortDesc) ordered.asReversed() else ordered
         }
 
-        // 搜索结果渲染即预解析可见前 5 首（并发、进 prefetchedPlays 缓存）：
+        // 搜索结果渲染即预解析可见前 10 首（并发、进 prefetchedPlays 缓存）：
         // 用户点任何一首可见歌 → 缓存命中 0~1s 起播，不再等解析。
         LaunchedEffect(sortedSearchResults) {
-            if (sortedSearchResults.isNotEmpty()) viewModel.prefetchSongs(sortedSearchResults.take(5))
+            if (sortedSearchResults.isNotEmpty()) viewModel.prefetchSongs(sortedSearchResults.take(10))
         }
 
         Box(modifier = resultModifier) {
@@ -4725,10 +5232,22 @@ fun MusicSearchTab(
                         LaunchedEffect(moreNearBottom, moreHas, moreLoading) {
                             if (moreNearBottom && moreHas && !moreLoading) viewModel.loadMoreSearch()
                         }
+                        // 迷雾渐隐（对齐 3D 唱片架两侧雾化遮罩）：列表上下边缘淡出透出背景。
+                        // 顶部雾只在已滚动后出现——停在顶部时不雾化排序标签/首行；滚动时 180ms 淡入。
+                        val topFogScrolled by remember {
+                            derivedStateOf { moreState.firstVisibleItemIndex > 0 || moreState.firstVisibleItemScrollOffset > 6 }
+                        }
+                        val topFogAlpha by animateFloatAsState(
+                            if (topFogScrolled) 1f else 0f, tween(180), label = "searchTopFog"
+                        )
                         LazyColumn(
                             state = moreState,
-                            modifier = Modifier.fillMaxSize(),
-                            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 24.dp),
+                            modifier = Modifier.fillMaxSize().verticalListFog(
+                                topFade = 32.dp, bottomFade = 56.dp, topKeepProvider = { topFogAlpha }
+                            ),
+                            // 顶部 padding ≥ 顶部雾高：停在顶部时首行内容落在雾外（可读性）；
+                            // 底部 padding ≥ 底部雾高：滚到底时「加载更多」提示不被雾罩住
+                            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 36.dp, bottom = 60.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             item {
@@ -4745,7 +5264,14 @@ fun MusicSearchTab(
                                             animationSpec = tween(220), label = "sortBg"
                                         )
                                         val fg by animateColorAsState(
-                                            targetValue = if (on) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                            targetValue = when {
+                                                // 1.3.7 审查修复：MD3 模式选中态是 primary 底，
+                                                // 字也用了 primary → 同色不可见。改为 onPrimary。
+                                                on && LocalMd3Style.current -> MaterialTheme.colorScheme.onPrimary
+                                                // 液态模式选中态底是磨砂 frost（不是 primary 底），字保持 primary 才有对比度
+                                                on -> MaterialTheme.colorScheme.primary
+                                                else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                            },
                                             animationSpec = tween(220), label = "sortFg"
                                         )
                                         val pad by animateDpAsState(
@@ -4972,6 +5498,8 @@ fun SettingsThemeTab(
 ) {
     val scrollState = rememberScrollState()
     var showFloatLyrics by remember { mutableStateOf(false) }
+    // 悬浮窗歌曲列表设置页入口（悬浮球/面板透明度、弹窗颜色、自定义图标）
+    var showFloatPlayer by remember { mutableStateOf(false) }
     // 音乐偏好入口：设置里随时可改（首启弹窗只在引导+风格选择完成后弹一次）
     var showTastePrefs by remember { mutableStateOf(false) }
     // 「更新日志」入口已按用户要求挪到「账号」页（ProfileTab 的 更新日志 → ChangelogScreen），
@@ -5002,21 +5530,21 @@ fun SettingsThemeTab(
                         SegColumn {
                 val rememberLastOn by viewModel.rememberLast.collectAsState()
                 SegClick(
-                    index = 0, count = 9,
+                    index = 0, count = 10,
                     icon = Icons.Outlined.Image,
                     title = "主题与个性化",
                     summary = "此风格暂不支持自定义壁纸",
                     onClick = onNavigateToCustomCenter
                 )
                 SegClick(
-                    index = 1, count = 9,
+                    index = 1, count = 10,
                     icon = Icons.Rounded.Palette,
                     title = "主题与颜色",
                     summary = "可调整应用内大部分的主题设置与风格",
                     onClick = onNavigateToColorPalette
                 )
                 SegSwitch(
-                    index = 2, count = 9,
+                    index = 2, count = 10,
                     icon = if (viewModel.isForceDarkMode) Icons.Rounded.DarkMode else Icons.Rounded.LightMode,
                     title = "暗色模式",
                     summary = "强制使用深色界面",
@@ -5027,7 +5555,7 @@ fun SettingsThemeTab(
                     }
                 )
             SegSwitch(
-                        index = 3, count = 9,
+                        index = 3, count = 10,
                         icon = Icons.Rounded.FormatColorText,
                         title = "文字变白",
                         summary = "仅文字转白，图标保持主题色，对抗暗色壁纸",
@@ -5038,7 +5566,7 @@ fun SettingsThemeTab(
                         }
                     )
                 SegClick(
-                    index = 4, count = 9,
+                    index = 4, count = 10,
                     icon = Icons.Rounded.Lyrics,
                     title = "悬浮歌词（测试版）",
                     summary = "桌面歌词：可穿透、可调色、可调透明度",
@@ -5047,9 +5575,19 @@ fun SettingsThemeTab(
                 if (showFloatLyrics) {
                     FloatingLyricsSettingsSheet(backdrop = backdrop, onDismiss = { showFloatLyrics = false })
                 }
+                SegClick(
+                    index = 5, count = 10,
+                    icon = Icons.Rounded.PictureInPictureAlt,
+                    title = "悬浮窗",
+                    summary = "一个可以快捷切换音乐的悬浮窗口 强烈推荐使用",
+                    onClick = { showFloatPlayer = true }
+                )
+                if (showFloatPlayer) {
+                    FloatingPlayerSettingsSheet(backdrop = backdrop, onDismiss = { showFloatPlayer = false })
+                }
 
                 SegSwitch(
-                    index = 5, count = 9,
+                    index = 6, count = 10,
                     icon = Icons.Rounded.MusicNote,
                     title = "波浪进度条",
                     summary = "进度条样式",
@@ -5060,7 +5598,7 @@ fun SettingsThemeTab(
                     }
                 )
                 SegClick(
-                    index = 6, count = 9,
+                    index = 7, count = 10,
                     icon = Icons.Rounded.Equalizer,
                     title = "音乐偏好",
                     summary = "音乐类型 关注艺人（参与推荐打分）",
@@ -5068,7 +5606,7 @@ fun SettingsThemeTab(
                 )
                 // 与「暗色模式」同样的卡片样式
                 SegSwitch(
-                    index = 7, count = 9,
+                    index = 8, count = 10,
                     icon = Icons.Rounded.Restore,
                     title = "记住上次播放",
                     summary = "下次打开应用继续上次的歌与进度",
@@ -5076,12 +5614,14 @@ fun SettingsThemeTab(
                     onCheckedChange = { on -> viewModel.setRememberLast(ctx, on) }
                 )
                 SegClick(
-                    index = 8, count = 9,
+                    index = 9, count = 10,
                     icon = Icons.Rounded.Equalizer,
                     title = "音质切换",
                     summary = "当前：" + AudioQuality.label() + "，点击进入音质选择",
                     onClick = onNavigateToAudioQuality
                 )
+                // 「悬浮窗歌曲列表」SegSwitch 已删除：开关与调整项合并进
+                // FloatingPlayerSettingsSheet 顶部（1.3.7 设置入口合并）
                 if (showTastePrefs) {
                     MusicTasteSettingsSheet(backdrop = backdrop, onDismiss = { showTastePrefs = false })
                 }
@@ -5111,7 +5651,7 @@ fun SettingsThemeTab(
                     val rememberLastOn by viewModel.rememberLast.collectAsState()
                     SegClick(
                             backdrop = backdrop,
-                        index = 0, count = 9,
+                        index = 0, count = 10,
                         icon = Icons.Outlined.Image,
                         title = "主题与个性化",
                         summary = "此风格暂不支持自定义壁纸",
@@ -5119,7 +5659,7 @@ fun SettingsThemeTab(
                     )
                     SegClick(
                             backdrop = backdrop,
-                        index = 1, count = 9,
+                        index = 1, count = 10,
                         icon = Icons.Rounded.Palette,
                         title = "主题与颜色",
                         summary = "可调整应用内大部分的主题设置与风格",
@@ -5127,7 +5667,7 @@ fun SettingsThemeTab(
                     )
                     SegSwitch(
                             backdrop = backdrop,
-                        index = 2, count = 9,
+                        index = 2, count = 10,
                         icon = if (viewModel.isForceDarkMode) Icons.Rounded.DarkMode else Icons.Rounded.LightMode,
                         title = "暗色模式",
                         summary = "强制使用深色界面",
@@ -5139,7 +5679,7 @@ fun SettingsThemeTab(
                     )
                 SegSwitch(
                             backdrop = backdrop,
-                            index = 3, count = 9,
+                            index = 3, count = 10,
                             icon = Icons.Rounded.FormatColorText,
                             title = "文字变白",
                             summary = "仅文字转白，图标保持主题色，对抗暗色壁纸",
@@ -5151,7 +5691,7 @@ fun SettingsThemeTab(
                         )
                     SegClick(
                             backdrop = backdrop,
-                        index = 4, count = 9,
+                        index = 4, count = 10,
                         icon = Icons.Rounded.Lyrics,
                         title = "悬浮歌词（测试版）",
                         summary = "桌面歌词：可穿透、可调色、可调透明度",
@@ -5160,10 +5700,21 @@ fun SettingsThemeTab(
                     if (showFloatLyrics) {
                         FloatingLyricsSettingsSheet(backdrop = backdrop, onDismiss = { showFloatLyrics = false })
                     }
+                    SegClick(
+                            backdrop = backdrop,
+                        index = 5, count = 10,
+                        icon = Icons.Rounded.PictureInPictureAlt,
+                        title = "悬浮窗",
+                        summary = "一个可以快捷切换音乐的悬浮窗口 强烈推荐使用",
+                        onClick = { showFloatPlayer = true }
+                    )
+                    if (showFloatPlayer) {
+                        FloatingPlayerSettingsSheet(backdrop = backdrop, onDismiss = { showFloatPlayer = false })
+                    }
 
                     SegSwitch(
                             backdrop = backdrop,
-                        index = 5, count = 9,
+                        index = 6, count = 10,
                         icon = Icons.Rounded.MusicNote,
                         title = "波浪进度条",
                         summary = "进度条样式",
@@ -5175,7 +5726,7 @@ fun SettingsThemeTab(
                     )
                     SegClick(
                             backdrop = backdrop,
-                        index = 6, count = 9,
+                        index = 7, count = 10,
                         icon = Icons.Rounded.Equalizer,
                         title = "音乐偏好",
                         summary = "音乐类型 关注艺人（参与推荐打分）",
@@ -5184,7 +5735,7 @@ fun SettingsThemeTab(
                     // 与「暗色模式」同样的卡片样式
                     SegSwitch(
                             backdrop = backdrop,
-                        index = 7, count = 9,
+                        index = 8, count = 10,
                         icon = Icons.Rounded.Restore,
                         title = "记住上次播放",
                         summary = "下次打开应用继续上次的歌与进度",
@@ -5193,13 +5744,15 @@ fun SettingsThemeTab(
                     )
                     SegClick(
                             backdrop = backdrop,
-                        index = 8, count = 9,
+                        index = 9, count = 10,
                         icon = Icons.Rounded.Equalizer,
                         title = "音质切换",
                         summary = "当前：" + AudioQuality.label() + "，点击进入音质选择",
                         onClick = onNavigateToAudioQuality
                     )
-                    if (showTastePrefs) {
+                    // 「悬浮窗歌曲列表」SegSwitch 已删除：开关与调整项合并进
+                    // FloatingPlayerSettingsSheet 顶部（1.3.7 设置入口合并）
+                                        if (showTastePrefs) {
                         MusicTasteSettingsSheet(backdrop = backdrop, onDismiss = { showTastePrefs = false })
                     }
                 }
@@ -8703,9 +9256,19 @@ fun HistoryScreen(
                         }
                     }
                 } else {
+                    // 迷雾渐隐（与搜索页同款）：上下边缘淡出透出背景；顶部雾滚动后才出现
+                    val historyListState = rememberLazyListState()
+                    val historyTopFogScrolled by remember {
+                        derivedStateOf { historyListState.firstVisibleItemIndex > 0 || historyListState.firstVisibleItemScrollOffset > 6 }
+                    }
+                    val historyTopFogAlpha by animateFloatAsState(
+                        if (historyTopFogScrolled) 1f else 0f, tween(180), label = "historyTopFog"
+                    )
                     LazyColumn(
-                        modifier = Modifier.fillMaxSize().nestedScroll(collapseBehavior.nestedScrollConnection),
-                        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 24.dp),
+                        state = historyListState,
+                        modifier = Modifier.fillMaxSize().nestedScroll(collapseBehavior.nestedScrollConnection)
+                            .verticalListFog(topFade = 32.dp, bottomFade = 56.dp, topKeepProvider = { historyTopFogAlpha }),
+                        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 36.dp, bottom = 60.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         itemsIndexed(
@@ -8734,6 +9297,40 @@ fun HistoryScreen(
         }
     }
 }
+
+/**
+ * 列表上下「迷雾」渐隐（对齐 3D 唱片架两侧雾化遮罩的同款实现：内容层内 DST_IN 掩罩）：
+ * 内容先画进离屏图层，再用垂直渐变按 alpha 乘掉上下边缘内容——边缘处列表淡出、透出底层背景，
+ * 有自定义壁纸/模糊背景时同样自然（不会出现色带）。仅影响绘制，不改变布局与触摸区域。
+ * [topKeepProvider] 返回顶部雾强度 0-1：0 = 顶部完全不雾化（列表停在顶部时保住首行/标签可读）。
+ */
+private fun Modifier.verticalListFog(
+    topFade: Dp = 32.dp,
+    bottomFade: Dp = 56.dp,
+    topKeepProvider: () -> Float = { 1f }
+): Modifier = this
+    .graphicsLayer { compositingStrategy = androidx.compose.ui.graphics.CompositingStrategy.Offscreen }
+    .drawWithContent {
+        drawContent()
+        val h = size.height
+        if (h <= 0f) return@drawWithContent
+        val topPx = topFade.toPx() * topKeepProvider().coerceIn(0f, 1f)
+        val botPx = bottomFade.toPx()
+        if (topPx <= 0f && botPx <= 0f) return@drawWithContent
+        // DST_IN 只看 alpha：Black(alpha=1)=保留内容，Transparent(alpha=0)=抹掉内容
+        val stops = buildList {
+            if (topPx > 0f) {
+                add(0f to Color.Transparent)
+                add((topPx / h).coerceAtMost(0.5f) to Color.Black)
+            }
+            if (botPx > 0f) {
+                add(1f - (botPx / h).coerceIn(0f, 0.5f) to Color.Black)
+                add(1f to Color.Transparent)
+            }
+            if (isEmpty()) { add(0f to Color.Black); add(1f to Color.Black) }
+        }
+        drawRect(Brush.verticalGradient(*stops.toTypedArray()), blendMode = BlendMode.DstIn)
+    }
 
 @Composable
 fun GenericSearchBar(
@@ -8859,6 +9456,29 @@ fun Modifier.md3OrGlassBackdrop(
     }
 
 class MainActivity : ComponentActivity() {
+    companion object {
+        /** 悬浮播放器用：当前 Activity 实例（App 内模糊 decorView 用）。 */
+        @Volatile var fpInstance: MainActivity? = null
+
+        /** App 内真模糊：给 decorView 施加 RenderEffect（一代同款技巧）。 */
+    fun setDecorBlur(enabled: Boolean) {
+        val act = fpInstance ?: return
+        runCatching {
+            val decor = act.window.decorView
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                if (enabled) {
+                    val effect = android.graphics.RenderEffect.createBlurEffect(
+                        48f, 48f, android.graphics.Shader.TileMode.CLAMP
+                    )
+                    decor.setRenderEffect(effect)
+                } else {
+                    decor.setRenderEffect(null)
+                }
+            }
+        }
+    }
+    }
+
     override fun attachBaseContext(newBase: Context) {
         val conf = Configuration(newBase.resources.configuration)
         conf.fontScale = 1.0f                       // 忽略系统字体缩放，软件始终保持原大小
@@ -8869,6 +9489,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        fpInstance = this
         super.onCreate(savedInstanceState)
         if (FloatingLyricsPrefs.isEnabled(this)) FloatingLyricsService.start(this)
         // MD3 导航栏沉浸小白条：前提是窗口 edge-to-edge —— 窗口不开边到边时系统
@@ -8945,6 +9566,29 @@ class MainActivity : ComponentActivity() {
                     (pc.blue * 255f).toInt().coerceIn(0, 255)
                 )
             )
+        }
+    }
+
+    // 悬浮窗歌曲列表：整套动态色同步（面板背景/文字/主色跟随主题）
+    androidx.compose.runtime.LaunchedEffect(
+        customAnimatedColorScheme.primary,
+        customAnimatedColorScheme.surfaceContainerHigh,
+        customAnimatedColorScheme.onSurface,
+        isDark
+    ) {
+        runCatching {
+            fun toArgb(c: androidx.compose.ui.graphics.Color): Int = android.graphics.Color.argb(
+                (c.alpha * 255f).toInt().coerceIn(0, 255),
+                (c.red * 255f).toInt().coerceIn(0, 255),
+                (c.green * 255f).toInt().coerceIn(0, 255),
+                (c.blue * 255f).toInt().coerceIn(0, 255)
+            )
+            FloatingPlayerState.primaryColor = toArgb(customAnimatedColorScheme.primary)
+            FloatingPlayerState.onPrimaryColor = toArgb(customAnimatedColorScheme.onPrimary)
+            FloatingPlayerState.surfaceHiColor = toArgb(customAnimatedColorScheme.surfaceContainerHigh)
+            FloatingPlayerState.onSurfaceColor = toArgb(customAnimatedColorScheme.onSurface)
+            FloatingPlayerState.onSurfaceVarColor = toArgb(customAnimatedColorScheme.onSurfaceVariant)
+            FloatingPlayerState.isDarkTheme = isDark
         }
     }
 
@@ -9641,6 +10285,20 @@ data class ChangelogEntry(val version: String, val items: List<String>)
 
 /** 各版本改动要点（只写项目里真实存在 / 真实修过的内容）。 */
 private val CHANGELOG: List<ChangelogEntry> = listOf(
+    ChangelogEntry(
+        version = "1.3.7",
+        items = listOf(
+            "悬浮窗歌曲列表：新增半透明悬浮球播放器，支持磨砂穿透、自定义图标（GIF/PNG）、透明度调节、音源切换、封面列表",
+            "悬浮窗设置页：实时预览复制体、16 色+自定义+动态取色、透明度滑杆、自定义图标选择器、分离式列表",
+            "悬浮窗交互：小白条 morph 展开选项（收起/退出）、切歌高亮动画、歌曲封面 LRU 缓存加速加载",
+            "通知栏修复：媒体播放按钮不再消失，进度实时更新",
+            "播放稳定性：解析超时延长 20s、预解析扩到 3 首并行、跨源匹配排除 DJ/Live/Bootleg 等变体、恢复播放自动续播",
+            "3D 歌单：抽出观察/收藏/更多按钮去背景，删除按钮统一移到歌单列表长按",
+            "设置页分离式列表（MD3 风格）+ 悬浮窗图标居中修复",
+            "通知气泡清理：只保留媒体播放控制，不再出现第二条"
+        )
+    ),
+
     ChangelogEntry(
         version = "1.3.6",
         items = listOf(

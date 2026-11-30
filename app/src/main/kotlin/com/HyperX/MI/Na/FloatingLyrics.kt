@@ -365,6 +365,9 @@ class FloatingLyricsService : Service() {
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setPriority(NotificationCompat.PRIORITY_MIN)
+            // 通知中心不再显示本服务的独立气泡（只保留 8802 媒体通知）：
+            // MIN 优先级 + SECRET 可见性 + 通道已是 IMPORTANCE_MIN —— 满足前台服务要求但不入栏
+            .setVisibility(NotificationCompat.VISIBILITY_SECRET)
         b.addAction(
             0,
             if (locked) "解锁" else "锁定",
@@ -1602,7 +1605,9 @@ class FloatingLyricsService : Service() {
         /** 已存活的 Service 实例：applyNow 直接驱动它刷新，不依赖 startService 能否送达。 */
         @Volatile
         private var instance: FloatingLyricsService? = null
-        private const val NOTIF_ID = 8802
+        // 8804：让出与媒体通知共用的 8802——此前本服务 startForeground 的极简通知会覆盖
+        // 带播放按钮的媒体通知（通知栏按钮「有时消失」的根因之一）。悬浮播放器服务用 8803。
+        private const val NOTIF_ID = 8804
         private const val PANEL_WIDTH_DP = 306
         private const val PANEL_EST_HEIGHT_DP = 560
 

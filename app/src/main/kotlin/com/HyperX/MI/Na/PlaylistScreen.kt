@@ -545,6 +545,42 @@ fun PlaylistScreen(
     // 详情页开关同步给全局：MainActivity 据此隐藏底部导航栏（与其他子页同规则）
     LaunchedEffect(detailId) { PlaylistDetailBus.open.value = detailId != null }
     DisposableEffect(detailId) { onDispose { PlaylistDetailBus.open.value = false } }
+    // 待确认删除的歌单（详情页删除按钮 / 列表卡长按都会落到这里）
+    var deleteTarget by remember { mutableStateOf<PlaylistInfo?>(null) }
+
+    // 删除歌单：本地立即删；云端删除完成后再触发一次同步，
+    // 防止 syncPlaylists 在云端删除落库前把云端残留又还原回本地（表现为「删了又回来」）。
+    fun performPlaylistDelete(target: PlaylistInfo) {
+        PlaylistStore.delete(context, target.id)
+        if (detailId == target.id) detailId = null
+        playlists = PlaylistStore.load(context)
+        viewModel.deletePlaylistCloud(target) { playlists = PlaylistStore.load(context) }
+        AppToast.show("已删除歌单「${target.name}」")
+    }
+
+    // 删除歌单确认框：列表页长按 / 详情页删除按钮共用
+    deleteTarget?.let { target ->
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { deleteTarget = null },
+            title = { Text("删除歌单", fontWeight = FontWeight.Bold) },
+            text = {
+                Text(
+                    "确定删除歌单「${target.name}」（${target.songs.size} 首）吗？\n\n" +
+                        "本地与云端的这份歌单都会被删除。"
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val t = target
+                    deleteTarget = null
+                    performPlaylistDelete(t)
+                }) { Text("删除", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = {
+                TextButton(onClick = { deleteTarget = null }) { Text("取消") }
+            }
+        )
+    }
     var menuSong by remember { mutableStateOf<PlaylistSong?>(null) }
     // 唱片架长按：与其他界面（搜索/收藏）同一个 SongLongPressSheet，零差别
     var shelfMenuSong by remember { mutableStateOf<Song?>(null) }
@@ -628,7 +664,8 @@ fun PlaylistScreen(
                         if (PlaylistStore.isLoggedIn(context)) sheet = PlaylistSheetKind.IMPORT
                         else showImportLoginRequired = true
                     },
-                    onOpenDetail = { detailId = it }
+                    onOpenDetail = { detailId = it },
+                    onDeleteRequest = { deleteTarget = it }
                 )
             } else {
                 // 歌单详情 = 两种陈列模式：统一场景容器（STACK 原生唱片架 ↔ SIMPLE 简洁列表，简单 fade 过渡）
@@ -648,25 +685,30 @@ fun PlaylistScreen(
                                     downloadedSongs = downloadedSongs,
                                     onBack = { detailId = null },
                                     onDelete = {
-                                        PlaylistStore.delete(context, currentDetail.id)
-                                        viewModel.deletePlaylistCloud(currentDetail)
-                                        detailId = null
-                                        playlists = PlaylistStore.load(context)
+                                        // 统一走 performPlaylistDelete：本地删除 + 云端删除 + 删除后收敛同步，
+                                        // 与列表页长按删除/详情页删除按钮保持同一条链路。
+                                        performPlaylistDelete(currentDetail)
                                     },
                                     onSongMenu = { shelfMenuSong = it.toSong() })
                             }
                         )
                     }
-                    // 右上两态切换器（模式名只留切换器旁这一处，PlaylistShelfModeHint 底部实例已删）
-                    PlaylistShelfModeSwitcher(
-                        mode = shelfMode,
-                        onMode = { shelfModeName = it.name },
+                    // 右上：两态切换器 + 删除歌单入口（模式名只留切换器旁这一处，PlaylistShelfModeHint 底部实例已删）
+                    Column(
                         modifier = Modifier
                             .align(Alignment.TopEnd)
                             .statusBarsPadding()
                             // 下移约 24dp（top 64dp → 88dp）：避开顶栏，落在唱片架顶栏下方
                             .padding(top = 88.dp, end = 16.dp),
-                    )
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        PlaylistShelfModeSwitcher(
+                            mode = shelfMode,
+                            onMode = { shelfModeName = it.name },
+                        )
+                        // 删除歌单入口已移除：改为在歌单列表长按删除（外层统一入口）
+                    }
                 }
             }
         }
@@ -1522,9 +1564,26 @@ private fun PlaylistImportSheet(
 
                 // 3. 扫码区（二维码 + 登录链接 + 可选 Cookie 登录）
                 val session = qrSession
-                // QQ 等平台的 image_url 直链带 Referer 校验会 403，AsyncImage 静默失败导致二维码空白；
-                // 统一改走后端封面防盗链代理，加载失败再回退本地 QrCodeImage 渲染 qrUrl，保证必出码。
+                // 上游 image_url 有两种形态，必须分开处理：
+                //  ① QQ 音乐返回 data:image/png;base64 内联图（且 url 为空）——这种图不能走后端封面防盗链代理
+                //    （代理按 http 直链转发，data:URI 必失败），之前就因此回落到空的 qrUrl，
+                //    界面最终显示「服务端未返回二维码」。data: 内联图直接本地解码渲染。
+                //  ② 网易云等返回 http 直链（带 Referer 校验会 403）——仍统一走后端封面代理，
+                //    加载失败再回退本地 QrCodeImage 渲染 qrUrl，保证必出码。
                 var qrImageFailed by remember(session?.imageUrl) { mutableStateOf(false) }
+                val qrInlineBitmap = remember(session?.imageUrl) {
+                    val dataUrl = session?.imageUrl
+                    if (dataUrl != null && dataUrl.startsWith("data:")) {
+                        runCatching {
+                            val b64 = dataUrl.substringAfter("base64,", "")
+                            if (b64.isBlank()) null
+                            else {
+                                val bytes = android.util.Base64.decode(b64, android.util.Base64.DEFAULT)
+                                android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                            }
+                        }.getOrNull()
+                    } else null
+                }
                 if (session != null) {
                     Spacer(Modifier.height(12.dp))
                     Column(
@@ -1532,7 +1591,13 @@ private fun PlaylistImportSheet(
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
                         when {
-                            session.imageUrl.isNotBlank() && !qrImageFailed -> AsyncImage(
+                            qrInlineBitmap != null -> Image(
+                                bitmap = qrInlineBitmap.asImageBitmap(),
+                                contentDescription = "登录二维码",
+                                contentScale = ContentScale.Fit,
+                                modifier = Modifier.size(180.dp).clip(RoundedCornerShape(16.dp))
+                            )
+                            session.imageUrl.isNotBlank() && !session.imageUrl.startsWith("data:") && !qrImageFailed -> AsyncImage(
                                 model = MusicApiClient.coverProxy(session.imageUrl, "", ""),
                                 contentDescription = "登录二维码",
                                 onError = { qrImageFailed = true },
@@ -2259,6 +2324,7 @@ private fun PlaylistHomeSpace(
     onCreate: () -> Unit,
     onImport: () -> Unit,
     onOpenDetail: (String) -> Unit,
+    onDeleteRequest: (PlaylistInfo) -> Unit = {},
 ) {
     val context = LocalContext.current
     androidx.activity.compose.BackHandler { onBack() }
@@ -2320,7 +2386,8 @@ private fun PlaylistHomeSpace(
                         PlaylistHomeCard(
                             pl = pl,
                             modifier = Modifier.animateItem().listItemEnter(idx),
-                            onClick = { onOpenDetail(pl.id) }
+                            onClick = { onOpenDetail(pl.id) },
+                            onLongClick = { onDeleteRequest(pl) }
                         )
                     }
                 }
@@ -2499,6 +2566,7 @@ private fun PlaylistHomeCard(
     pl: PlaylistInfo,
     modifier: Modifier = Modifier,
     onClick: () -> Unit,
+    onLongClick: () -> Unit = {},
 ) {
     val shape = RoundedCornerShape(16.dp)
     Row(
@@ -2510,7 +2578,8 @@ private fun PlaylistHomeCard(
             .combinedClickable(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,
-                onClick = onClick
+                onClick = onClick,
+                onLongClick = onLongClick
             )
             .padding(horizontal = 14.dp, vertical = 14.dp),
         verticalAlignment = Alignment.CenterVertically
